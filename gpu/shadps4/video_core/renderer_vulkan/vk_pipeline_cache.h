@@ -114,6 +114,9 @@ struct PipelineSelection {
     bool compilation_pending = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
+    /// gow3: set: a start-up rebuild from a precompile list (vk_precompile_boot.cpp) translates
+    /// the programs, not program_cache.
+    struct PrecompileBoot* boot{};
 };
 
 /// gow3: a draw-preparation worker's own program state (see vk_draw_prep.h).
@@ -132,6 +135,13 @@ struct PrepWorker {
 };
 
 struct PreparedDraw;
+
+/// gow3 (GOW3_PRECOMPILE_BOOT, vk_precompile_boot.cpp): the start-up rebuild and the list it
+/// translated, kept for its pipeline pass (PipelineCache::BuildPrecompilePipelines).
+struct PrecompileBootDeleter {
+    void operator()(PrecompileBoot* boot) const;
+};
+using PrecompileBootPtr = std::unique_ptr<PrecompileBoot, PrecompileBootDeleter>;
 
 class PipelineCache {
 public:
@@ -206,6 +216,16 @@ private:
     bool RefreshGraphicsKey(PipelineSelection& sel);
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
+    friend struct PrecompileBoot;
+    /// gow3 (GOW3_PRECOMPILE_BOOT, vk_precompile_boot.cpp): the start-up rebuild in two steps.
+    bool PreparePrecompileList(const std::function<void(u32 done, u32 total)>& progress);
+    /// Translates the prepared list into the store after a recompiler change dropped its
+    /// shaders; false when nothing was prepared or the rebuild stopped. `progress(done, total)`
+    /// follows the entries (Precompile::BootProgressOf).
+    bool RunPrecompileList(const std::function<void(u32 done, u32 total)>& progress);
+    Result BootProgram(PipelineSelection& sel, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
+                       const Shader::ShaderParams& params, Shader::Backend::Bindings& binding,
+                       const Shader::RuntimeInfo& runtime_info);
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
@@ -277,6 +297,8 @@ private:
     /// False when this pipeline key is already in the store (nothing to write).
     bool NewPipelineKey(const std::string& name);
     void ReportDiskShaders();
+
+    PrecompileBootPtr precompile_boot;
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,
