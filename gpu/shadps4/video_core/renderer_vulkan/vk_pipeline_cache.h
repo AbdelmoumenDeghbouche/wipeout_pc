@@ -165,7 +165,9 @@ public:
     /// gow3: the same load on low-priority threads while the game runs; the GPU thread takes
     /// the results a few at a time (PumpWarmUp). False when it cannot (zip archive store).
     bool StartBackgroundWarmUp();
-    void StartOnDemand();
+    /// `progress(done, total)`: only while a start-up rebuild runs (PreparePrecompileList,
+    /// RunPrecompileList, BuildPrecompilePipelines).
+    void StartOnDemand(const std::function<void(u32 done, u32 total)>& progress);
     void Sync();
     void ReportCompilerStats();
 
@@ -319,8 +321,21 @@ private:
         u64 keys_skipped, keys_written;
     } disk_stats{}, disk_reported{};
     std::chrono::steady_clock::time_point disk_report{};
+    /// GOW3_DISK_SHADERS and the toggle bit allow disk shaders (StartOnDemand,
+    /// PrecompileBootBeforeWarmUp).
+    [[nodiscard]] bool DiskShadersWanted() const;
     [[nodiscard]] bool DiskShadersActive() const;
     void IndexDiskShaders();
+    /// The shared part of StartOnDemand and PrecompileBootBeforeWarmUp, with the store open,
+    /// concurrent reads and disk shaders wanted: index the store, or read the list and rebuild. The
+    /// list and its code are read before anything is dropped. `compatible`: CheckCacheProfile's
+    /// result; the store's records are read only when true. `on_demand`: StartOnDemand. Without a
+    /// ready list it still drops a store with another marker; a warm-up start leaves that store and
+    /// disk_shaders as they were. True when the saved shader files were dropped.
+    bool BeginDiskShaders(bool compatible, bool on_demand,
+                          const std::function<void(u32 done, u32 total)>& progress);
+    void RebuildDiskShaders(const char* why, u32 unfinished_passes,
+                            const std::function<void(u32 done, u32 total)>& progress);
     bool LoadDiskProgram(u64 hash);
     /// Index for a new permutation: a slot the store left empty, else the next one.
     [[nodiscard]] size_t NewPermutationIndex(const Program& program) const;
