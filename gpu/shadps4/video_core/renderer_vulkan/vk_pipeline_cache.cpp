@@ -13,6 +13,7 @@
 #include "gow3_threads.h"
 
 #include "common/hash.h"
+#include "common/scope_exit.h"
 #include "common/thread.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -78,6 +79,9 @@ struct AsyncGraphicsCompilation {
     GraphicsPipeline::SerializationSupport data;
     std::unique_ptr<GraphicsPipeline> pipeline;
     bool failure_logged = false;
+    /// gow3 (GOW3_PRECOMPILE_BOOT): handed over by the pipeline pass, not by a draw: the compile
+    /// leaves the compile policy alone, and a failed build leaves pending_graphics.
+    bool pass = false;
 };
 
 constexpr static auto SpirvVersion1_6 = 0x00010600U;
@@ -644,7 +648,20 @@ void PipelineCache::PublishGraphics(bool wait) {
                           std::hash<GraphicsPipelineKey>{}(it.key()), build->job.Error());
                 build->failure_logged = true;
             }
+            if (build->job.Failed() && build->pass) {
+                // gow3 (GOW3_PRECOMPILE_BOOT): dropped, so a draw builds this pipeline itself.
+                ++pass_builds_failed;
+                it = pending_graphics.erase(it);
+                continue;
+            }
             ++it;
+            continue;
+        }
+        if (build->pass && !build->pipeline->Handle()) {
+            // gow3 (GOW3_PRECOMPILE_BOOT): the driver refused it (logged when built): dropped,
+            // so a draw builds this pipeline itself.
+            ++pass_builds_failed;
+            it = pending_graphics.erase(it);
             continue;
         }
         const auto key = it.key();
@@ -655,6 +672,7 @@ void PipelineCache::PublishGraphics(bool wait) {
         }
         graphics_pipelines.emplace(key, std::move(build->pipeline));
         ++num_new_pipelines;
+        pass_builds_published += build->pass;
         it = pending_graphics.erase(it);
     }
 }
@@ -791,33 +809,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (background || pending_graphics.contains(sel.graphics_key)) {
         if (background && !pending_graphics.contains(sel.graphics_key) && compiler->HasCapacity()) {
             PhaseTimer capture{g_gow3_snapshot_ns};
-            auto build = std::make_shared<AsyncGraphicsCompilation>();
-            build->selection = sel;
-            build->selection.regs = nullptr;
-            build->live_infos = sel.infos;
-            for (u32 i = 0; i < MaxShaderStages; ++i) {
-                if (sel.infos[i]) {
-                    build->infos[i] = std::make_unique<Shader::Info>(*sel.infos[i]);
-                    build->user_data[i].assign(sel.infos[i]->user_data.begin(), sel.infos[i]->user_data.end());
-                    build->infos[i]->user_data = build->user_data[i];
-                    build->selection.infos[i] = build->infos[i].get();
-                    build->fetch[i].Capture(*build->infos[i]);
-                }
-            }
-            const bool queued = build->job.Start(*compiler, [this, build] {
-                // Only the vertex stage uses fetch-shader guest pointers during pipeline construction.
-                Shader::Gcn::ScopedFetchShaderSnapshot snapshot{build->fetch[u32(SwStage::Vertex)]};
-                PhaseTimer compile{g_gow3_async_ns};
-                auto& s = build->selection;
-                build->pipeline = std::make_unique<GraphicsPipeline>(
-                    instance, scheduler, desc_heap, profile, s.graphics_key,
-                    *worker_pipeline_caches[AsyncCompiler::WorkerIndex()],
-                    s.infos, s.runtime_infos, s.fetch_shader, s.modules, build->data, false);
-                return build;
-            });
-            if (queued) {
-                pending_graphics.emplace(sel.graphics_key, std::move(build));
-            }
+            StartGraphicsBuild(sel, sel.infos, false);
         }
         if (const auto pending = pending_graphics.find(sel.graphics_key);
             pending != pending_graphics.end() && GraceWait(pending->second->job)) {
@@ -857,6 +849,101 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         sel.fetch_shader.reset();
     }
     return it->second.get();
+}
+
+std::shared_ptr<AsyncGraphicsCompilation> PipelineCache::StartGraphicsBuild(
+    const PipelineSelection& sel, const std::array<const Shader::Info*, MaxShaderStages>& live,
+    bool pass) {
+    auto build = std::make_shared<AsyncGraphicsCompilation>();
+    build->selection = sel;
+    build->selection.regs = nullptr;
+    build->selection.worker = nullptr;
+    build->live_infos = live;
+    build->pass = pass;
+    for (u32 i = 0; i < MaxShaderStages; ++i) {
+        if (sel.infos[i]) {
+            build->infos[i] = std::make_unique<Shader::Info>(*sel.infos[i]);
+            build->user_data[i].assign(sel.infos[i]->user_data.begin(), sel.infos[i]->user_data.end());
+            build->infos[i]->user_data = build->user_data[i];
+            build->selection.infos[i] = build->infos[i].get();
+            build->fetch[i].Capture(*build->infos[i]);
+        }
+    }
+    const bool queued = build->job.Start(*compiler, [this, build] {
+        // Only the vertex stage uses fetch-shader guest pointers during pipeline construction.
+        Shader::Gcn::ScopedFetchShaderSnapshot snapshot{build->fetch[u32(SwStage::Vertex)]};
+        PhaseTimer compile{g_gow3_async_ns};
+        t_pass_build = build->pass;
+        SCOPE_EXIT {
+            t_pass_build = false;
+        };
+        auto& s = build->selection;
+        build->pipeline = std::make_unique<GraphicsPipeline>(
+            instance, scheduler, desc_heap, profile, s.graphics_key,
+            *worker_pipeline_caches[AsyncCompiler::WorkerIndex()],
+            s.infos, s.runtime_infos, s.fetch_shader, s.modules, build->data, false);
+        return build;
+    });
+    if (!queued) {
+        return nullptr;
+    }
+    pending_graphics.emplace(sel.graphics_key, build);
+    return build;
+}
+
+Precompile::PipelineStep PipelineCache::StartPassPipeline(const PipelineSelection& selection,
+                                                          const PrepWorker& worker,
+                                                          const char** why) {
+    using Precompile::PipelineStep;
+    const auto& key = selection.graphics_key;
+    if (graphics_pipelines.contains(key) || pending_graphics.contains(key)) {
+        return PipelineStep::Have;
+    }
+    if (EmulatorSettings.IsShaderCollect()) {
+        if (why) {
+            *why = "shader collection is on";
+        }
+        return PipelineStep::Dropped; // no background build either (GetGraphicsPipeline)
+    }
+    // The published pipeline binds each program's own Info, as a draw's does; the worker's
+    // copies only feed the build's snapshot.
+    std::array<const Shader::Info*, MaxShaderStages> live{};
+    for (u32 i = 0; i < MaxShaderStages; ++i) {
+        if (!selection.infos[i]) {
+            continue;
+        }
+        const auto found = std::ranges::find_if(worker.infos, [&](const auto& item) {
+            return &item.second == selection.infos[i];
+        });
+        if (found == worker.infos.end()) {
+            if (why) {
+                *why = "a stage's Info is not the selection's";
+            }
+            return PipelineStep::Dropped;
+        }
+        live[i] = &found->first->info;
+    }
+    SeedWorkerCaches();
+    return StartGraphicsBuild(selection, live, true) ? PipelineStep::Queued : PipelineStep::Full;
+}
+
+bool PipelineCache::WaitPassBuilds(u64 until_ns) {
+    for (const auto& [_, build] : pending_graphics) {
+        if (!build->pass || !build->job.Pending()) {
+            continue; // a draw's, or published or failed already
+        }
+        const u64 now = CompilePolicy::Now();
+        if (now >= until_ns || !build->job.WaitFor(std::chrono::nanoseconds{until_ns - now})) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t PipelineCache::PassBuildsRunning() const {
+    return std::ranges::count_if(pending_graphics, [](const auto& item) {
+        return item.second->pass && item.second->job.Pending();
+    });
 }
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
@@ -1286,10 +1373,18 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (sel.worker) {
         // gow3: draw-preparation worker: look up only, with the worker's own Info copy.
         auto& worker = *sel.worker;
+        if (sel.from_store && DiskShadersActive() && !program_cache.contains(params.hash)) {
+            // GPU command thread, the only writer (LoadDiskProgram takes the lock itself).
+            LoadDiskProgram(params.hash);
+        }
         std::shared_lock lk{programs_mutex};
         const auto found_program = program_cache.find(params.hash);
         if (found_program == program_cache.end() || !found_program->second->info_template) {
             worker.failed = true;
+            worker.failure = found_program == program_cache.end()
+                                 ? "program neither in use nor in the store"
+                                 : "program's translation pending";
+            worker.failed_stage = u32(sw_stage);
             return {};
         }
         const Program* program = found_program->second.get();
@@ -1301,18 +1396,33 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         // pointers in the registers; ahead of the GPU thread that memory may already be
         // reused. A fault returns here (runtime_fault_recover) and the draw is left to the GPU
         // thread. A jump out of the specialization leaks its partial allocations (rare).
+        // The pipeline pass keeps its own recovery point around the whole selection.
+        sigjmp_buf* const outer = runtime_fault_recover;
         sigjmp_buf recover;
         if (sigsetjmp(recover, 0)) {
+            runtime_fault_recover = outer;
             worker.failed = true;
+            worker.failure = "read faulted in its specialization";
+            worker.failed_stage = u32(sw_stage);
             return {};
         }
         runtime_fault_recover = &recover;
         info.RefreshFlatBuf();
         auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
-        runtime_fault_recover = nullptr;
+        runtime_fault_recover = outer;
         const auto it = std::ranges::find(program->modules, spec, &Program::Module::spec);
         if (it == program->modules.end()) {
             worker.failed = true;
+            worker.failure = "permutation missing";
+            worker.failed_stage = u32(sw_stage);
+            if (sel.from_store) {
+                // The pipeline pass may translate it (PrecompileBoot::AddVariant), with the
+                // bindings this stage started from.
+                worker.missing_spec = std::move(spec);
+                worker.missing_binding = binding;
+                worker.missing_runtime = runtime_info;
+                worker.missing_hw = hw_stage;
+            }
             return {};
         }
         info.AddBindings(binding);

@@ -35,4 +35,10 @@ struct CompilePolicy {
 
 inline CompilePolicy g_compile_policy;
 
+/// gow3 (GOW3_PRECOMPILE_BOOT): set on a compile worker while it builds a pipeline the start-up
+/// pipeline pass handed over. Its compile leaves the policy alone (CreateCachedGraphicsPipeline):
+/// the pass builds the list's pipelines before the game runs, which is no sign of a draw's
+/// pipelines coming now.
+inline thread_local bool t_pass_build = false;
+
 } // namespace Vulkan

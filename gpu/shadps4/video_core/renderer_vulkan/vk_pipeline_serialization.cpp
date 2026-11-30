@@ -351,8 +351,13 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
         return result.result == vk::Result::eSuccess || !cache ? std::move(result)
                                                               : create(nullptr, used_info, false);
     };
+    const auto compiled = [&] {
+        if (!t_pass_build) {
+            g_compile_policy.Compiled(CompilePolicy::Now());
+        }
+    };
     if (!enabled) {
-        g_compile_policy.Compiled(CompilePolicy::Now()); // gow3: no cache, every build compiles
+        compiled(); // gow3: no cache, every build compiles
         return create_any(info);
     }
     SCOPE_EXIT {
@@ -378,7 +383,7 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
         !ValidKey(global) || !ValidKey(BinaryKey(pipeline_key))) {
         ++binary_errors;
         ++binary_misses;
-        g_compile_policy.Compiled(CompilePolicy::Now());
+        compiled();
         return create_any(info);
     }
     const auto pipeline_id = BinaryKey(pipeline_key);
@@ -454,7 +459,7 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
         destroy();
     }
     ++binary_misses;
-    g_compile_policy.Compiled(CompilePolicy::Now()); // gow3: a real compile
+    compiled(); // gow3: a real compile
     flags.flags = vk::PipelineCreateFlags2{static_cast<VkPipelineCreateFlags>(info.flags)} |
                   vk::PipelineCreateFlagBits2::eCaptureDataKHR;
     auto result = create(nullptr, captured_info, false);
@@ -1178,7 +1183,7 @@ void PipelineCache::IndexDiskShaders() {
         }
         const u64 hash = std::strtoull(name.substr(0, sep).c_str(), nullptr, 16);
         const auto idx = std::strtoul(name.c_str() + sep + 1, nullptr, 10);
-        if (hash && idx < 64) {
+        if (hash && idx < Precompile::MaxPermutations) {
             disk_permutations[hash].push_back(u32(idx));
         }
     }
@@ -1236,12 +1241,8 @@ bool PipelineCache::LoadDiskProgram(u64 hash) {
         // Not CompileSPV, which asserts: a saved blob the driver refuses is translated again.
         std::vector<u32> code(spv.size() / sizeof(u32));
         std::memcpy(code.data(), spv.data(), spv.size());
-        const vk::ShaderModuleCreateInfo module_info{
-            .codeSize = code.size() * sizeof(u32),
-            .pCode = code.data(),
-        };
-        const auto [module_result, module] = instance.GetDevice().createShaderModule(module_info);
-        if (module_result != vk::Result::eSuccess || !module) {
+        const auto module = TryCreateShaderModule(code);
+        if (!module) {
             reject();
             continue;
         }
@@ -1522,6 +1523,62 @@ bool PipelineCache::MergeWarmStage(WarmStage& stage) {
         stage.result = stage.module;
     }
     stage.info = &program.info;
+    return true;
+}
+
+// gow3 (GOW3_PRECOMPILE_BOOT): a module from SPIR-V without CompileSPV's assert; null when the
+// driver refuses it.
+vk::ShaderModule PipelineCache::TryCreateShaderModule(std::span<const u32> spv) {
+    const vk::ShaderModuleCreateInfo module_info{
+        .codeSize = spv.size() * sizeof(u32),
+        .pCode = spv.data(),
+    };
+    const auto [module_result, module] = instance.GetDevice().createShaderModule(module_info);
+    return module_result == vk::Result::eSuccess ? module : vk::ShaderModule{};
+}
+
+// gow3 (GOW3_PRECOMPILE_BOOT): as a merge into a program the game already uses, at the index the
+// game's own translation would take, so the store's names and pipeline keys stay those the game
+// would write; the SPIR-V before the meta, as the shader compiler writes them.
+bool PipelineCache::InsertPassVariant(u64 hash, std::vector<u32>&& spv,
+                                      Shader::StageSpecialization&& spec,
+                                      bool& inserted_out) {
+    const auto it_pgm = program_cache.find(hash);
+    if (it_pgm == program_cache.end() || it_pgm->second->pending) {
+        return false; // a pending translation takes the next index
+    }
+    Program& program = *it_pgm->second;
+    spec.info = &program.info;
+    const auto it = std::ranges::find(program.modules, spec, &Program::Module::spec);
+    if (it != program.modules.end()) {
+        inserted_out = false;
+        return true;
+    }
+    const size_t index = NewPermutationIndex(program);
+    if (index >= Precompile::MaxPermutations) {
+        return false; // the entry build's Translate never reads an index this high
+    }
+    // A shader patch for this permutation replaces the translation: CompileModule and the
+    // async build load it, so the game builds it.
+    const auto hw_stage = program.info.hw_stage;
+    if (EmulatorSettings.IsPatchShaders() && GetShaderPatch(hash, hw_stage, index, "spv")) {
+        return false;
+    }
+    // Not CompileSPV, which asserts: a module the driver refuses is left to the game.
+    const auto module = TryCreateShaderModule(spv);
+    if (!module) {
+        return false;
+    }
+    Vulkan::SetObjectName(instance.GetDevice(), module, GetShaderName(hw_stage, hash, index));
+    RegisterShaderBinary(std::move(spv), hash, index);
+    RegisterShaderMeta(program.info, spec.fetch_shader_data, spec, HashCombine(hash, u64(index)),
+                       index);
+    {
+        std::unique_lock lock{programs_mutex};
+        program.InsertPermut(module, std::move(spec), index);
+    }
+    disk_stats.compiled += DiskShadersActive();
+    inserted_out = true;
     return true;
 }
 

@@ -14,6 +14,35 @@ namespace Vulkan {
 
 namespace Precompile {
 
+/// The pass hands a pipeline to the compile workers only while fewer tasks than this wait in
+/// their queue (64, shared with the shader translations): the rest stays for the draws.
+constexpr size_t PassQueueDepth = 48;
+
+/// What became of a built entry's pipeline.
+enum class PipelineStep {
+    Have,    ///< built or being built already
+    Queued,  ///< handed to the compile workers
+    Full,    ///< the workers' queue holds PassQueueDepth tasks, or time is up: again later
+    Dropped, ///< not selected: a program or permutation is missing, or a read faulted
+};
+
+/// What a pass selection found of a stage's variant (permutation) it missed in its program.
+enum class PassVariant : u8 {
+    Missing, ///< the program is in use or saved, without it
+    Pending, ///< the program is in use and the game is translating a variant of it
+};
+
+/// Whether the pass translates a missing variant into the program and selects again: not
+/// while the game translates one (that takes the next index).
+[[nodiscard]] constexpr bool AddsVariant(PassVariant found) {
+    return found == PassVariant::Missing;
+}
+
+/// The pass's variants of programs in use or saved, added to them.
+struct VariantCounts {
+    u32 added = 0;
+};
+
 /// The start-up rebuild's progress on the loading screen: one count for all its phases.
 struct BootProgress {
     u32 done, total;
@@ -29,6 +58,12 @@ struct BootProgress {
 
 /// Permutations a program takes: IndexDiskShaders reads indices below it.
 constexpr size_t MaxPermutations = 64;
+
+/// For the pipeline pass's log: what a pass selection found besides its PipelineStep.
+struct PipelineTrace {
+    const char* dropped = nullptr; ///< why, for PipelineStep::Dropped (a static text)
+    std::optional<u32> stage;      ///< the SwStage `dropped` is about, when it is one stage's
+};
 
 } // namespace Precompile
 
