@@ -31,6 +31,10 @@
 // recorded words alone (CheckWalk). An assert in the translator ends the game instead: a marker
 // file beside the list (for the shipped list, in the shader cache folder) names the entry being
 // translated, and the next start skips the entries it names (CrashMarker).
+//
+// Once the store has indexed what the rebuild wrote, the pipeline of each entry it built is
+// selected and handed to the compile workers (Pipeline, below), and the
+// start waits for them (BuildPrecompilePipelines); GOW3_PRECOMPILE_BOOT_PIPELINES=0 skips that.
 
 #include <algorithm>
 #include <bit>
@@ -66,6 +70,7 @@
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/recompiler.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/renderer_vulkan/vk_compile_policy.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_precompile_fetch.h"
@@ -84,6 +89,10 @@ using Shader::SwStage;
 
 constexpr u32 MaxDetails = 8;        ///< detail lines per reason
 constexpr auto ProgressInterval = std::chrono::seconds(1);
+constexpr auto PipelineProgressInterval = std::chrono::seconds(5);
+/// The pipeline pass waits for the compile workers this long at a time, then looks at their
+/// queue again: wait_for takes no unbounded time.
+constexpr u64 PipelineWaitNs = 1'000'000;
 /// Size of the SRT walker code generator (flatten_extended_userdata_pass.cpp).
 constexpr u64 WalkerCodeSize = 32ull << 20;
 
@@ -275,6 +284,7 @@ struct PrecompileBoot {
     PipelineCache::Result Program(const Shader::ShaderParams& params, HwStage hw_stage,
                                   SwStage sw_stage, Shader::Backend::Bindings& binding,
                                   const Shader::RuntimeInfo& runtime_info);
+    PipelineStep Pipeline(const RecordedKey& key, PipelineTrace& trace);
 
     /// The rebuild's (Run): the entries it translated, by index, and how long it took.
     std::vector<u32> built;
@@ -475,6 +485,55 @@ std::optional<Reject> PrecompileBoot::Select(const RecordedKey& key, Shadow& sha
         return Reject::Faulted;
     }
     return selected ? std::nullopt : std::optional{Reject::NotSelected};
+}
+
+/// The pipeline pass's, for an entry built and indexed: its pipeline, selected from a new
+/// shadow copy lookup-only as a draw-preparation worker does, except that a program not in use
+/// is read from the store first (PipelineSelection::from_store). A missing program or
+/// permutation, or a read outside the recorded words, drops it: a draw then builds the pipeline.
+/// The pipeline is handed to the compile workers inside the same recovery point, before the copy
+/// goes: the build's snapshot reads it. `trace` gets why it was dropped.
+PipelineStep PrecompileBoot::Pipeline(const RecordedKey& key, PipelineTrace& trace) {
+    if (cache.compiler->Depth() >= PassQueueDepth) {
+        return PipelineStep::Full;
+    }
+    Shadow shadow;
+    if (!MapShadow(key, shadow)) {
+        trace.dropped = "no room for the shadow copy";
+        return PipelineStep::Dropped;
+    }
+    const auto regs = Registers(key, shadow);
+    PrepWorker worker{};
+    PipelineSelection selection{};
+    selection.regs = regs.get();
+    selection.worker = &worker;
+    selection.from_store = true;
+    selection.draw_indirect_params = {u16(key.vertex_sgpr_offset), key.instance_sgpr_offset};
+    auto step = PipelineStep::Dropped;
+    trace.dropped = "a read faulted out of the selection"; // what a jump out of Guarded leaves
+    // Out here: a fault jumps out of Guarded past the destructors inside it.
+    const auto fetch = FetchOverrideOf(key);
+    const Shader::Gcn::ScopedFetchShaderOverride fetch_scope{fetch ? &*fetch : nullptr};
+    Watch();
+    Guarded([&] {
+        try {
+            const bool selected = cache.RefreshGraphicsKey(selection);
+            if (worker.failed) {
+                trace = {worker.failure, worker.failed_stage};
+            } else if (!selected) {
+                trace.dropped = "selection failed";
+            } else if (FaultState().faults != 0) {
+                trace.dropped = "read outside the recorded words";
+            } else {
+                step = cache.StartPassPipeline(selection);
+            }
+        } catch (...) {
+            trace.dropped = "exception";
+        }
+    });
+    FaultState().Stop();
+    arena.Unmap(shadow.address, *shadow.layout);
+    return step;
 }
 
 /// The entry's words and each stage's code, laid out with guard pages and filled in.
@@ -803,6 +862,7 @@ bool PipelineCache::PreparePrecompileList(const std::function<void(u32, u32)>& p
                                       Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
                                       "shaders.list.boot")
                                 : path + ".boot";
+    // Kept for the pipeline pass (BuildPrecompilePipelines), which releases it.
     precompile_boot.reset(new PrecompileBoot{*this, std::move(*parsed), crash_marker});
     return true;
 }
@@ -812,6 +872,100 @@ bool PipelineCache::RunPrecompileList(const std::function<void(u32, u32)>& progr
         precompile_boot.reset();
     }
     return precompile_boot != nullptr;
+}
+
+/// Each entry the rebuild built, its pipeline selected from the store
+/// (PrecompileBoot::Pipeline) and handed to the compile workers; while their queue is full
+/// (Full) this waits for them, publishes and tries the entry again.
+void PipelineCache::BuildPrecompilePipelines(const std::function<void(u32, u32)>& on_screen) {
+    // Released when this returns, also with the pass off.
+    const PrecompileBootPtr run = std::move(precompile_boot);
+    if (!run) {
+        return;
+    }
+    if (const char* pipelines = std::getenv("GOW3_PRECOMPILE_BOOT_PIPELINES");
+        pipelines && std::string_view{pipelines} == "0") {
+        std::printf("Precompile boot: pipelines off (GOW3_PRECOMPILE_BOOT_PIPELINES=0)\n");
+        return;
+    }
+    auto& boot = *run;
+    const u32 entries = u32(boot.built.size());
+    u32 had = 0, dropped = 0;
+    const auto started = std::chrono::steady_clock::now();
+    auto last_progress = started;
+    const auto progress = [&](const auto& print) {
+        if (const auto now = std::chrono::steady_clock::now();
+            now - last_progress >= PipelineProgressInterval) {
+            last_progress = now;
+            print();
+        }
+    };
+    // The loading screen's second half counts the list's entries as the rebuild's does: up to
+    // the built entry handed over, so the entries the rebuild did not build count as passed and
+    // the bar ends full.
+    const u32 count = u32(boot.list.keys.size());
+    u32 passed = 0;
+    const auto report = [&] {
+        const auto [shown, total] = BootProgressOf(boot.files, count, boot.files, count, passed);
+        on_screen(shown, total);
+    };
+    const auto entries_done = [&](u32 done) {
+        passed = boot.built[done];
+        report();
+        progress([&] {
+            std::printf("Precompile boot: pipelines: %u of %u entries\n", done, entries);
+        });
+    };
+    // A build counts as running until PublishGraphics takes it: wait, then publish.
+    const auto wait_and_publish = [this] {
+        WaitPassBuilds(CompilePolicy::Now() + PipelineWaitNs);
+        PublishGraphics();
+    };
+    for (u32 done = 0; done < entries; ++done) {
+        entries_done(done);
+        const u32 index = boot.built[done];
+        const auto& key = boot.list.keys[index];
+        PipelineTrace trace;
+        auto step = boot.Pipeline(key, trace);
+        while (step == PipelineStep::Full) {
+            entries_done(done);
+            wait_and_publish();
+            step = boot.Pipeline(key, trace);
+        }
+        had += step == PipelineStep::Have;
+        if (step == PipelineStep::Dropped && ++dropped <= MaxDetails) {
+            std::printf("Precompile boot: pipelines: entry %u (recorded key %016llx) dropped%s, "
+                        "%s\n",
+                        index, static_cast<unsigned long long>(key.key_hash),
+                        trace.stage ? fmt::format(" at sw stage {}", *trace.stage).c_str() : "",
+                        trace.dropped);
+        }
+    }
+    do {
+        report();
+        progress([&] {
+            std::printf("Precompile boot: pipelines: waiting for %zu builds\n",
+                        PassBuildsRunning());
+        });
+        wait_and_publish();
+    } while (PassBuildsRunning() > 0);
+    // The pass's compiles are no sign that a draw's pipelines compile now (CompilePolicy). Its
+    // builds were all published or dropped, so none of them can set the policy after this.
+    g_compile_policy.background_until_ns.store(0, std::memory_order_relaxed);
+    passed = count;
+    report();
+    const auto now = std::chrono::steady_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count();
+    const auto total_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - boot.started).count();
+    // No draw ran yet: every pipeline there is the pass's.
+    const u32 built = u32(graphics_pipelines.size());
+    std::printf("Precompile boot: pipelines: %u entries, %u built, %u built already, %u "
+                "dropped, %u failed, in %lld ms (translation %llu ms), %lld ms since the rebuild "
+                "began\n",
+                entries, built, had, dropped, entries - had - dropped - built,
+                static_cast<long long>(ms), static_cast<unsigned long long>(boot.run_ms),
+                static_cast<long long>(total_ms));
 }
 
 } // namespace Vulkan

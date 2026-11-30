@@ -1178,7 +1178,7 @@ void PipelineCache::IndexDiskShaders() {
         }
         const u64 hash = std::strtoull(name.substr(0, sep).c_str(), nullptr, 16);
         const auto idx = std::strtoul(name.c_str() + sep + 1, nullptr, 10);
-        if (hash && idx < 64) {
+        if (hash && idx < Precompile::MaxPermutations) {
             disk_permutations[hash].push_back(u32(idx));
         }
     }

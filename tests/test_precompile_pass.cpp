@@ -1,4 +1,4 @@
-// Shared decisions of the start-up rebuild (vk_precompile_pass.h): the loading screen's count.
+// The loading screen's count of the start-up rebuild (vk_precompile_pass.h).
 #include <cassert>
 #include "video_core/renderer_vulkan/vk_precompile_pass.h"
 
