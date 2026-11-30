@@ -230,6 +230,11 @@ private:
     bool RefreshComputeKey();
     friend struct PrecompileBoot;
     /// gow3 (GOW3_PRECOMPILE_BOOT, vk_precompile_boot.cpp): the start-up rebuild in two steps.
+    /// PreparePrecompileList reads the list and the code it needs from the game files, before
+    /// anything is dropped: true keeps them for RunPrecompileList. False without a list, with
+    /// the switch off, a list that cannot be read or no fault guard, and (logged as skipped)
+    /// when the game files gave too little of that code or the list needs code and has no index
+    /// (GameCodeSuffices); the start then goes on as without a list.
     bool PreparePrecompileList(const std::function<void(u32 done, u32 total)>& progress);
     /// Translates the prepared list into the store after a recompiler change dropped its
     /// shaders; false when nothing was prepared or the rebuild stopped. `progress(done, total)`

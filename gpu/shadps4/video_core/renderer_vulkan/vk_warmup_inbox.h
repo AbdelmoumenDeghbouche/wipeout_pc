@@ -19,6 +19,15 @@ inline bool UseOnDemandPipelines(bool binary_cache, bool supported, bool capture
     return background_warmup && binary_cache && supported && !capture_only;
 }
 
+/// gow3 (GOW3_PRECOMPILE_BOOT): whether the start-up rebuild runs once the list's code is read.
+/// Not when the list needed the code of `wanted` programs from the game files and fewer than 9
+/// in 10 were `read` (no game folder, an archive not found or not read): the start then goes on
+/// as without a list. A few programs not in the game files (1 of 1,283 for the shipped list)
+/// do not stop it.
+constexpr bool GameCodeSuffices(std::uint32_t wanted, std::uint32_t read) {
+    return std::uint64_t{read} * 10 >= std::uint64_t{wanted} * 9;
+}
+
 /// gow3 (GOW3_PRECOMPILE_BOOT): whether a rebuild start skips the pipeline pass, as
 /// GOW3_PRECOMPILE_BOOT_PIPELINES=0 does. `unfinished`: the passes in a row that started and
 /// did not end (ShaderProfile/pass_attempts, 0 when absent). One unfinished pass (a quit) builds

@@ -36,6 +36,13 @@
 // selected and handed to the compile workers (Pipeline, below), and the
 // start waits for them (BuildPrecompilePipelines); GOW3_PRECOMPILE_BOOT_PIPELINES=0 skips that.
 // A start after two unfinished passes in a row skips it too (ShaderProfile/pass_attempts).
+//
+// A list without the code of some of its programs gets it from the player's game files when an
+// index of the files that hold it lies beside the list (<list>.files, vk_precompile_files.h):
+// the update folder (GOW3_PATCH_DIR), then the game's (GOW3_GAME_DIR). The code is read before
+// the first entry and released with the list after the pipeline pass. Without the index, or
+// when fewer than 9 in 10 of those programs are found, the rebuild is skipped and the start
+// goes on as without a list (PreparePrecompileList).
 
 #include <algorithm>
 #include <bit>
@@ -75,10 +82,12 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_precompile_fetch.h"
+#include "video_core/renderer_vulkan/vk_precompile_files.h"
 #include "video_core/renderer_vulkan/vk_precompile_guard.h"
 #include "video_core/renderer_vulkan/vk_precompile_list.h"
 #include "video_core/renderer_vulkan/vk_precompile_pass.h"
 #include "video_core/renderer_vulkan/vk_precompile_shadow.h"
+#include "video_core/renderer_vulkan/vk_warmup_inbox.h"
 
 namespace Vulkan {
 
@@ -297,6 +306,82 @@ u64 PeakMemoryMiB() {
 #endif
 }
 
+/// What ReadListCode did: the files it counted (0 when nothing was read), the programs whose
+/// code the list lacks and those found in the game files (none read without an index), and why
+/// some were not found, for the log.
+struct ListCodeRead {
+    u32 files = 0;
+    u32 wanted = 0;
+    u32 read = 0;
+    std::string why;
+};
+
+/// The code of the programs `list` names but does not hold, read from the game files into it
+/// when the index `<list_path>.files` exists (ReadGameCode); the list's own code is kept. The
+/// loading screen shows the files read as the first phase.
+ListCodeRead ReadListCode(ParsedList& list, const char* list_path,
+                          const std::function<void(u32 done, u32 total)>& progress) {
+    std::set<u64> wanted;
+    for (const auto& key : list.keys) {
+        for (const auto& stage : key.stages) {
+            if (!list.code.contains(stage.hash)) {
+                wanted.insert(stage.hash);
+            }
+        }
+    }
+    if (wanted.empty()) {
+        return {};
+    }
+    const std::filesystem::path index = std::string{list_path} + ".files";
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(index, error)) {
+        return {0, u32(wanted.size()), 0, "no index beside the list"};
+    }
+    std::vector<std::filesystem::path> dirs;
+    for (const char* name : {"GOW3_PATCH_DIR", "GOW3_GAME_DIR"}) {
+        if (const char* dir = std::getenv(name); dir && dir[0]) {
+            dirs.emplace_back(dir);
+        }
+    }
+    if (dirs.empty()) {
+        std::printf("Precompile boot: no game folder is set (GOW3_PATCH_DIR, GOW3_GAME_DIR)\n");
+    }
+    const auto started = std::chrono::steady_clock::now();
+    const u32 entries = u32(list.keys.size());
+    u32 files = 0;
+    auto game = ReadGameCode(
+        dirs, index,
+        [&](u32 done, u32 total) {
+            files = total;
+            const auto [shown, all] = BootProgressOf(total, entries, done, 0, 0);
+            progress(shown, all);
+        },
+        wanted);
+    // Only wanted programs, none of which the list holds: every one moves.
+    const u32 read = u32(game.by_program.size());
+    list.code.merge(game.by_program);
+    for (size_t i = 0; i < game.missing.size() && i < MaxDetails; ++i) {
+        std::printf("Precompile boot: not read from the game files: %s\n", game.missing[i].c_str());
+    }
+    if (game.missing.size() > MaxDetails) {
+        std::printf("Precompile boot: not read from the game files: %zu more\n",
+                    game.missing.size() - MaxDetails);
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - started)
+                        .count();
+    std::printf("Precompile boot: code read from the game files: %u programs from %u files in "
+                "%lld ms, %zu without code\n",
+                read, game.files_read, static_cast<long long>(ms), wanted.size() - read);
+    std::string why = dirs.empty()               ? "no game folder is set"
+                      : !game.missing.empty()    ? game.missing.front()
+                                                 : "the indexed game files do not hold them";
+    if (game.missing.size() > 1) {
+        why += fmt::format(" and {} more", game.missing.size() - 1);
+    }
+    return {files, u32(wanted.size()), read, std::move(why)};
+}
+
 } // namespace
 
 struct PrecompileBoot {
@@ -320,6 +405,8 @@ struct PrecompileBoot {
     std::vector<u32> built;
     u64 run_ms = 0;
     std::chrono::steady_clock::time_point started; ///< when Run began
+    /// The game files the list's code was read from first (ReadListCode), 0 for none: the
+    /// loading screen's first phase.
     u32 files = 0;
 
 private:
@@ -882,6 +969,12 @@ bool PipelineCache::PreparePrecompileList(const std::function<void(u32, u32)>& p
     if (!parsed) {
         return false;
     }
+    const auto code = ReadListCode(*parsed, path.c_str(), progress);
+    if (!GameCodeSuffices(code.wanted, code.read)) {
+        std::printf("Precompile boot: skipped, the game files gave %u of %u programs (%s)\n",
+                    code.read, code.wanted, code.why.c_str());
+        return false;
+    }
     if (!SetUpFaultGuard()) {
         return false;
     }
@@ -894,6 +987,7 @@ bool PipelineCache::PreparePrecompileList(const std::function<void(u32, u32)>& p
                                 : path + ".boot";
     // Kept for the pipeline pass (BuildPrecompilePipelines), which releases it.
     precompile_boot.reset(new PrecompileBoot{*this, std::move(*parsed), crash_marker});
+    precompile_boot->files = code.files;
     return true;
 }
 
