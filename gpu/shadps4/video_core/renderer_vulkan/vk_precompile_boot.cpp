@@ -35,6 +35,7 @@
 // Once the store has indexed what the rebuild wrote, the pipeline of each entry it built is
 // selected and handed to the compile workers (Pipeline, below), and the
 // start waits for them (BuildPrecompilePipelines); GOW3_PRECOMPILE_BOOT_PIPELINES=0 skips that.
+// A start after two unfinished passes in a row skips it too (ShaderProfile/pass_attempts).
 
 #include <algorithm>
 #include <bit>

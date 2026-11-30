@@ -1160,12 +1160,27 @@ void PipelineCache::RebuildDiskShaders(const char* why, u32 unfinished_passes,
     // (PreparePrecompileList), then its pipeline pass.
     const bool rebuilt = RunPrecompileList(progress);
     if (rebuilt) {
+        // gow3: the count of pipeline passes in a row that did not end is raised before this
+        // one and removed with the marker below, so a crash in the pass does not repeat at every
+        // start. An orderly exit in the middle of the pass leaves it raised too (a quit cannot
+        // be told from a crash), so two quits in a row also skip it once and the rest is built
+        // by draws. Skipped: the run is released, so the pass does not run.
+        if (SkipsPipelinePass(unfinished_passes)) {
+            std::printf("Precompile boot: the pipeline pass did not finish twice in a row; this "
+                        "start skips it\n");
+            precompile_boot.reset();
+        } else {
+            db.Save(Storage::BlobType::ShaderProfile, "pass_attempts",
+                    std::vector<u8>{u8(unfinished_passes + 1)});
+        }
         db.Flush();
         IndexDiskShaders();
         // The pass's selections read programs from the store (DiskShadersActive).
         disk_shaders = true;
         BuildPrecompilePipelines(progress);
     }
+    // The pass ended (or was skipped): the crash-loop count goes.
+    db.Remove(Storage::BlobType::ShaderProfile, "pass_attempts");
     db.Save(Storage::BlobType::ShaderProfile, "disk_shaders", DiskShaderMarker());
 }
 
@@ -1175,6 +1190,12 @@ bool PipelineCache::BeginDiskShaders(bool compatible, bool on_demand,
     std::vector<u8> marker, pass_attempts;
     if (compatible) {
         db.Load(Storage::BlobType::ShaderProfile, "disk_shaders", marker);
+        // A store from before the key has none, and the pass count is absent unless a pipeline
+        // pass started and did not end (RebuildDiskShaders): a Load would log the failed open.
+        const auto profile_blobs = db.ListBlobs(Storage::BlobType::ShaderProfile);
+        if (std::ranges::contains(profile_blobs, "pass_attempts")) {
+            db.Load(Storage::BlobType::ShaderProfile, "pass_attempts", pass_attempts);
+        }
     }
     const bool marker_equal = marker == DiskShaderMarker();
     // An out-of-date store is rebuilt when the list is ready. When it is not, only another marker
@@ -1193,6 +1214,11 @@ bool PipelineCache::BeginDiskShaders(bool compatible, bool on_demand,
         RebuildDiskShaders(why, pass_attempts.empty() ? 0u : u32{pass_attempts[0]}, progress);
     } else {
         IndexDiskShaders();
+        // A count left with a marked store (a Remove that failed, a driver key back to the
+        // recorded one) must not count toward a later rebuild's skip.
+        if (!pass_attempts.empty()) {
+            db.Remove(Storage::BlobType::ShaderProfile, "pass_attempts");
+        }
     }
     disk_shaders = true;
     return rebuild;
