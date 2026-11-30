@@ -174,7 +174,9 @@ public:
     /// gow3: the same load on low-priority threads while the game runs; the GPU thread takes
     /// the results a few at a time (PumpWarmUp). False when it cannot (zip archive store).
     bool StartBackgroundWarmUp();
-    void StartOnDemand();
+    /// `progress(done, total)`: only while a start-up rebuild runs (PreparePrecompileList,
+    /// RunPrecompileList, BuildPrecompilePipelines).
+    void StartOnDemand(const std::function<void(u32 done, u32 total)>& progress);
     void Sync();
     void ReportCompilerStats();
 
@@ -347,8 +349,25 @@ private:
         u64 keys_skipped, keys_written;
     } disk_stats{}, disk_reported{};
     std::chrono::steady_clock::time_point disk_report{};
+    /// GOW3_DISK_SHADERS and the toggle bit allow disk shaders (StartOnDemand,
+    /// PrecompileBootBeforeWarmUp).
+    [[nodiscard]] bool DiskShadersWanted() const;
     [[nodiscard]] bool DiskShadersActive() const;
     void IndexDiskShaders();
+    /// The shared part of StartOnDemand and PrecompileBootBeforeWarmUp, with the store open,
+    /// concurrent reads and disk shaders wanted: index the store, or read the list and rebuild.
+    /// `compatible`: CheckCacheProfile's result. `renew_store_without_build`: a list that is not
+    /// ready still drops the store and saves the marker (StartOnDemand); false leaves the store
+    /// and disk_shaders as they were. `driver_key`: the driver's pipeline-binary key
+    /// (StartOnDemand), empty for no check; a store marked by this build whose recorded key
+    /// differs is rebuilt when the list is ready (DiskShaderStartOf). True when the saved shader
+    /// files were dropped.
+    bool BeginDiskShaders(bool compatible, bool renew_store_without_build,
+                          const std::vector<u8>& driver_key,
+                          const std::function<void(u32 done, u32 total)>& progress);
+    void RebuildDiskShaders(const std::vector<u8>& marker, const std::vector<u8>& driver_key,
+                            u32 unfinished_passes,
+                            const std::function<void(u32 done, u32 total)>& progress);
     bool LoadDiskProgram(u64 hash);
     /// Index for a new permutation: a slot the store left empty, else the next one.
     [[nodiscard]] size_t NewPermutationIndex(const Program& program) const;
