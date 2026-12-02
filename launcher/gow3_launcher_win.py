@@ -74,7 +74,6 @@ RELEASES_PAGE = 'https://github.com/AbdelmoumenDeghbouche/wipeout_pc/releases/la
 REPO_PAGE = 'https://github.com/AbdelmoumenDeghbouche/wipeout_pc'
 KOFI_URL = 'https://ko-fi.com/abd_dbh'
 PAYPAL_EMAIL = 'a.deghbouche@esi-sba.dz'
-SUPPORT_CLOSE_ONLY = 3  # the first three starts offer only Close; "Don't show this again" from the fourth
 UPDATE_DIR = Path(tempfile.gettempdir()) / 'gow3-update'
 # Never copied over an installation by an update (the package does not hold them either).
 USER_FILES = ('user', 'out', 'mods', 'gow3.ini', 'mods.json', 'mods_presets.json', 'patches.json', 'last_run.log')
@@ -3804,28 +3803,15 @@ class Launcher:
         now.focus_set()
 
     def support_popup(self):
-        """The support box over the launcher at each start: Ko-fi and PayPal. It holds the window
-        until it is closed by hand; from the fourth time it offers "Don't show this again"
-        (support.json in the settings folder counts the times)."""
+        """The support box over the launcher at every start: Ko-fi and PayPal. It holds the window
+        until Close, Escape or the window's X closes it; the next start shows it again."""
         tk, ttk = self.tk, self.ttk
-        path = CONFIG_DIR / 'support.json'
-        state = load_json(path, {})
-        state = state if isinstance(state, dict) else {}
-        if state.get('hidden'):
-            return
-        shown = (state.get('shown') if isinstance(state.get('shown'), int) else 0) + 1
-        with contextlib.suppress(OSError):
-            atomic_write(path, json.dumps({'shown': shown}))
         win = tk.Toplevel(self.root, bg=PANEL)
         win.title(APP_NAME)
         win.transient(self.root)
         win.resizable(False, False)
-        hide = tk.BooleanVar(value=False)
 
         def close(_event=None):
-            if hide.get():
-                with contextlib.suppress(OSError):
-                    atomic_write(path, json.dumps({'shown': shown, 'hidden': True}))
             self.support_close = None
             win.destroy()
         self.support_close = close
@@ -3883,8 +3869,6 @@ class Launcher:
         tk.Frame(win, bg=LINE, height=self.px(1)).pack(fill='x', padx=pad, pady=(self.px(16), 0))
         bottom = tk.Frame(win, bg=PANEL)
         bottom.pack(fill='x', padx=pad, pady=(self.px(12), self.px(20)))
-        if shown > SUPPORT_CLOSE_ONLY:
-            ttk.Checkbutton(bottom, text=_("Don't show this again", 'Больше не показывать'), variable=hide).pack(side='left')
         ttk.Button(bottom, text=_('Close', 'Закрыть'), command=close).pack(side='right')
 
         win.update_idletasks()  # in the middle of the launcher
