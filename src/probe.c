@@ -38,6 +38,7 @@
 #include <execinfo.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <pthread.h>
 #endif
 
 typedef struct { uint64_t address, size, flags; } Segment;
@@ -674,11 +675,8 @@ static void dump_frames(ucontext_t *uc) {
     }
 }
 static void thread_dump(int sig, siginfo_t *info, void *context) { (void)sig; (void)info; dump_frames(context); }
-static void watchdog(int sig, siginfo_t *info, void *context) {
-    (void)info;
-    const char head[]="STOP: watchdog timeout; thread stacks:\n";
-    { ssize_t written_=write(2,head,sizeof(head)-1); (void)written_; }
-    dump_frames(context);
+/* Every other thread prints its own frames (thread_dump, SIGUSR2). */
+static void dump_threads(void) {
     int dir=open("/proc/self/task",O_RDONLY|O_DIRECTORY);
     char buffer[4096];
     long n;
@@ -690,9 +688,50 @@ static void watchdog(int sig, siginfo_t *info, void *context) {
             if (tid>0 && tid!=self) { syscall(SYS_tgkill,getpid(),tid,SIGUSR2); usleep(20000); }
             at+=d->reclen;
         }
+    if (dir>=0) close(dir);
     usleep(100000);
+}
+static void watchdog(int sig, siginfo_t *info, void *context) {
+    (void)info;
+    const char head[]="STOP: watchdog timeout; thread stacks:\n";
+    { ssize_t written_=write(2,head,sizeof(head)-1); (void)written_; }
+    dump_frames(context);
+    dump_threads();
     _exit(128 + sig);
 }
+#endif
+/* #186 #249: the picture stops while the music plays on, and only Alt+F4 ends the game. 20 s
+ * without a flip (loading screens and movies flip too) puts the thread stacks in the log, once per
+ * stop and 3 times at most, for the bug report; the game goes on. */
+enum { FREEZE_SECONDS=20 };
+static void freeze_watch(void) {
+    uint64_t last=0, draws_then=0;
+    unsigned still=0;
+    for (int dumps=0; dumps<3;) {
+#ifdef _WIN32
+        Sleep(1000);
+#else
+        sleep(1);
+#endif
+        unsigned long game, gpu;
+        uint64_t frames, draws, dispatches, submissions;
+        gow3gpu_frame_threads(&game,&gpu,&frames);
+        gow3gpu_draw_counts(&draws,&dispatches,&submissions);
+        if (!frames || frames!=last) { last=frames; still=0; draws_then=draws; continue; }
+        if (++still!=FREEZE_SECONDS) continue;
+        fprintf(stderr,"Freeze: no frame for %d s after %" PRIu64 " frames; %" PRIu64 " draws in that time "
+                "(game thread %lu, GPU thread %lu); thread stacks for the bug report:\n",
+                FREEZE_SECONDS,frames,draws-draws_then,game,gpu);
+        fflush(stderr);
+        dump_threads();
+        fflush(stderr);
+        ++dumps;
+    }
+}
+#ifdef _WIN32
+static DWORD WINAPI freeze_watch_thread(LPVOID unused) { (void)unused; freeze_watch(); return 0; }
+#else
+static void *freeze_watch_thread(void *unused) { (void)unused; freeze_watch(); return NULL; }
 #endif
 /* param.sfo lookup: string or integer value of key, 0 when absent. */
 static int sfo_value(const char *path, const char *key, char *text, size_t text_size, uint32_t *number) {
@@ -1261,6 +1300,7 @@ int main(int argc, char **argv) {
     watchdog_seconds = timeout_seconds;
     if (watchdog_seconds) CloseHandle(CreateThread(NULL,0,watchdog_thread,NULL,0,NULL));
     CloseHandle(CreateThread(NULL,0,start_watch_thread,NULL,0,NULL));
+    CloseHandle(CreateThread(NULL,0,freeze_watch_thread,NULL,0,NULL));
 #else
     page_size = (size_t)sysconf(_SC_PAGESIZE);
     struct sigaction sa = {0}; sa.sa_sigaction = fault; sa.sa_flags = SA_SIGINFO;
@@ -1274,6 +1314,8 @@ int main(int argc, char **argv) {
     struct sigaction alarm_action = {0}; alarm_action.sa_sigaction = watchdog; alarm_action.sa_flags = SA_SIGINFO;
     sigemptyset(&alarm_action.sa_mask); sigaction(SIGALRM, &alarm_action, NULL);
     alarm(timeout_seconds); /* 0 disables the watchdog */
+    pthread_t freeze_thread;
+    if (!pthread_create(&freeze_thread,NULL,freeze_watch_thread,NULL)) pthread_detach(freeze_thread);
 #endif
     FILE *f = fopen(argv[1], "rb");
     if (!f) fail("cannot open boot file; run prepare.py first");
