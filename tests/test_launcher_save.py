@@ -209,8 +209,8 @@ class EverySettingSavesTest(LauncherOverTemporaryFiles):
             return round(current + 0.25, 2) if current < 1.5 else 0.25
         if key in self.options:
             return next((value for value in self.options[key] if value != current), current)
-        if str(current).isdigit():
-            return str(int(current) + 5)
+        if str(current).isdigit():  # the Eliminator slider moves in steps of 100
+            return str(int(current) + (100 if key == 'eliminator_limit' else 5))
         return f'{key}-changed'
 
     def test_all_settings_save_without_detected_gpus(self):
@@ -250,32 +250,29 @@ class EverySettingSavesTest(LauncherOverTemporaryFiles):
         self.assertEqual(str(reopened.save_button['state']), 'disabled')
 
 class SupportPopupTest(LauncherOverTemporaryFiles):
-    def test_close_only_three_times_then_dont_show_again_works(self):
+    def test_shown_at_every_start_and_closed_by_close_or_the_x(self):
         before = set(self.root.winfo_children())  # the launcher's own hidden windows
 
         def popup():
             self.app.support_popup()
             self.root.update()
             boxes = [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel) and w not in before]
-            texts = []
-            for box in boxes:
-                stack = [box]
-                while stack:
-                    widget = stack.pop()
-                    stack.extend(widget.winfo_children())
-                    if isinstance(widget, ttk.Checkbutton):
-                        texts.append(widget)
-            return boxes, texts
-        for _start in range(3):
+            checks, stack = [], list(boxes)
+            while stack:
+                widget = stack.pop()
+                stack.extend(widget.winfo_children())
+                checks += [widget] if isinstance(widget, ttk.Checkbutton) else []
+            return boxes, checks
+        for start in range(5):
             boxes, checks = popup()
-            self.assertEqual((len(boxes), checks), (1, []))  # only Close the first three times
-            self.app.support_close()
-        boxes, checks = popup()
-        self.assertEqual(len(checks), 1)  # the fourth: "Don't show this again"
-        checks[0].invoke()
-        self.app.support_close()
-        self.assertEqual(popup()[0], [])  # never again
-        self.assertIsNone(self.app.support_close)
+            self.assertEqual((len(boxes), checks), (1, []))  # always shown, no "Don't show this again"
+            if start % 2:
+                self.root.tk.call(boxes[0].protocol('WM_DELETE_WINDOW'))  # the window's X
+            else:
+                self.app.support_close()
+            self.root.update()
+            self.assertFalse(boxes[0].winfo_exists())
+            self.assertIsNone(self.app.support_close)
 
 
 if __name__ == '__main__':

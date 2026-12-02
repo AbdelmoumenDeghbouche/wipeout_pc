@@ -1894,7 +1894,6 @@ EXTRA['pt'].update({
     'No money to spare? A star on GitHub, a bug report or telling a friend helps too.':
         'Sem grana sobrando? Uma estrela no GitHub, um relato de bug ou contar para um amigo também ajuda.',
     'Star on GitHub': 'Estrela no GitHub',
-    "Don't show this again": 'Não mostrar de novo',
     'Close': 'Fechar',
 })
 
@@ -1910,7 +1909,6 @@ EXTRA['es'].update({
     'No money to spare? A star on GitHub, a bug report or telling a friend helps too.':
         '¿Sin dinero de sobra? Una estrella en GitHub, un reporte de error o contárselo a un amigo también ayuda.',
     'Star on GitHub': 'Estrella en GitHub',
-    "Don't show this again": 'No volver a mostrar',
     'Close': 'Cerrar',
 })
 
