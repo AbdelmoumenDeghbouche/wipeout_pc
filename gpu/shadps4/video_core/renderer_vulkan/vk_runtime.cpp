@@ -197,6 +197,36 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
                       std::optional<VideoCore::SubresourceRange> subres_range) {
     BeforeImageAccess();
     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
+    // gow3: a guest multisampled image gets no upload from guest memory (RefreshImage), and a
+    // new Vulkan image has undefined content (on reused device memory: an older image's bytes).
+    // Its backing is cleared to zero on its first transition, through GetBarriers so that the
+    // tracked layout stays right. A backing filled by SetBackingSamples has left eUndefined.
+    auto* backing = image->backing;
+    if (backing->state.layout == vk::ImageLayout::eUndefined &&
+        backing->subresource_states.empty() && image->info.guest_samples > 1 &&
+        !image->info.props.is_block) [[unlikely]] {
+        scheduler.EndRendering();
+        image->GetBarriers(image_barriers, vk::ImageLayout::eTransferDstOptimal,
+                           vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eClear);
+        FlushBarriers();
+        const vk::ImageSubresourceRange range{
+            .aspectMask = image->aspect_mask,
+            .baseMipLevel = 0,
+            .levelCount = VK_REMAINING_MIP_LEVELS,
+            .baseArrayLayer = 0,
+            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+        };
+        const bool is_depth = image->info.props.is_depth;
+        scheduler.Record([handle = image->GetImage(), range, is_depth](vk::CommandBuffer cmdbuf) {
+            if (is_depth) {
+                cmdbuf.clearDepthStencilImage(handle, vk::ImageLayout::eTransferDstOptimal,
+                                              vk::ClearDepthStencilValue{}, range);
+            } else {
+                cmdbuf.clearColorImage(handle, vk::ImageLayout::eTransferDstOptimal,
+                                       vk::ClearColorValue{}, range);
+            }
+        });
+    }
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
     return image_barriers.size() != prev_num_barriers;
