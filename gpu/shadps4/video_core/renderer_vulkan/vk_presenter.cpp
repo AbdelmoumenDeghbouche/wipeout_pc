@@ -327,9 +327,22 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
                               EmulatorSettings.IsPipelineCacheEnabled();
     const bool capture_only = EmulatorSettingsImpl::Flag("GOW3_PIPELINE_BINARY_ISOLATED", false) &&
                               EmulatorSettingsImpl::Flag("GOW3_PIPELINE_CAPTURE_ONLY", false);
+    // gow3 (GOW3_PRECOMPILE_BOOT): a start-up rebuild shows its count; without one nothing is
+    // presented here. The first call presents at once.
+    std::chrono::steady_clock::time_point last_shown{};
+    const auto prepare_shaders = [&](u32 done, u32 total) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_shown < std::chrono::milliseconds(250)) {
+            return;
+        }
+        last_shown = now;
+        Gow3Overlay::SetLoading(true, done, total);
+        PresentLoadingFrame();
+    };
     if (UseOnDemandPipelines(binary_cache, instance.GetPipelineBinaryGlobalKey().keySize != 0,
                             capture_only, background_warmup)) {
-        rasterizer->GetPipelineCache().StartOnDemand();
+        rasterizer->GetPipelineCache().StartOnDemand(prepare_shaders);
+        Gow3Overlay::SetLoading(false, 0, 0);
         return;
     }
 

@@ -351,8 +351,13 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
         return result.result == vk::Result::eSuccess || !cache ? std::move(result)
                                                               : create(nullptr, used_info, false);
     };
+    const auto compiled = [&] {
+        if (!t_pass_build) {
+            g_compile_policy.Compiled(CompilePolicy::Now());
+        }
+    };
     if (!enabled) {
-        g_compile_policy.Compiled(CompilePolicy::Now()); // gow3: no cache, every build compiles
+        compiled(); // gow3: no cache, every build compiles
         return create_any(info);
     }
     SCOPE_EXIT {
@@ -378,7 +383,7 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
         !ValidKey(global) || !ValidKey(BinaryKey(pipeline_key))) {
         ++binary_errors;
         ++binary_misses;
-        g_compile_policy.Compiled(CompilePolicy::Now());
+        compiled();
         return create_any(info);
     }
     const auto pipeline_id = BinaryKey(pipeline_key);
@@ -454,7 +459,7 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
         destroy();
     }
     ++binary_misses;
-    g_compile_policy.Compiled(CompilePolicy::Now()); // gow3: a real compile
+    compiled(); // gow3: a real compile
     flags.flags = vk::PipelineCreateFlags2{static_cast<VkPipelineCreateFlags>(info.flags)} |
                   vk::PipelineCreateFlagBits2::eCaptureDataKHR;
     auto result = create(nullptr, captured_info, false);
@@ -1117,52 +1122,134 @@ void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
     Storage::DataBase::Instance().FinishPreload();
 }
 
-void PipelineCache::StartOnDemand() {
+void PipelineCache::StartOnDemand(const std::function<void(u32, u32)>& progress) {
     const bool compatible = CheckCacheProfile();
     auto& db = Storage::DataBase::Instance();
-    // gow3: GOW3_DISK_SHADERS=0 (or the toggle bit) translates every shader again, as before.
-    const bool disk_on = EmulatorSettingsImpl::Flag("GOW3_DISK_SHADERS", true) &&
-                         !Gow3Toggle::Disabled(Gow3Toggle::DiskShaders);
+    const bool disk_on = DiskShadersWanted();
     if (db.IsOpened() && db.ConcurrentReads() && !disk_on) {
         // This session numbers permutations by first use again: the store is rebuilt at the
         // next start with disk shaders on.
         ForgetDiskShaders();
     } else if (db.IsOpened() && db.ConcurrentReads()) {
-        std::vector<u8> marker;
-        if (compatible) {
-            db.Load(Storage::BlobType::ShaderProfile, "disk_shaders", marker);
-        }
-        const auto expected = DiskShaderMarker();
-        if (marker != expected) {
-            // Sessions without the marker numbered permutations by first use and overwrote the
-            // files by name: a meta and its SPIR-V are separate writes, so an exit between them
-            // can pair one shader's meta with another's SPIR-V. Another translator may also have
-            // produced different SPIR-V. Only the numbered permutation files are dropped (once):
-            // pipeline keys and the profile stay. A kept key whose slot now holds another
-            // permutation only makes the warm-up build a pipeline no draw asks for, since draws
-            // look pipelines up by their own key; a key whose slot is gone is skipped.
-            size_t dropped = 0;
-            for (const auto type : {Storage::BlobType::ShaderMeta, Storage::BlobType::ShaderBinary}) {
-                for (const auto& name : db.ListBlobs(type)) {
-                    db.Remove(type, name);
-                    ++dropped;
-                }
-            }
-            db.Save(Storage::BlobType::ShaderProfile, "disk_shaders", DiskShaderMarker());
-            std::printf("Pipeline startup: %zu saved shader files dropped for on-demand reads (%s), "
-                        "pipeline keys kept\n",
-                        dropped,
-                        marker.empty()                            ? "no marker"
-                        : marker == std::vector<u8>{0}            ? "disk shaders were off"
-                                                                  : "another translator");
-        } else {
-            IndexDiskShaders();
-        }
-        disk_shaders = true;
+        // gow3 (GOW3_PRECOMPILE_BOOT): a list that is not ready renews the store as without one.
+        BeginDiskShaders(compatible, true, BinaryKey(instance.GetPipelineBinaryGlobalKey()),
+                         progress);
     }
     db.FinishPreload();
     std::printf("Pipeline startup: on demand, no bulk warm-up (%zu saved programs)\n",
                 disk_permutations.size());
+}
+
+void PipelineCache::RebuildDiskShaders(const std::vector<u8>& marker,
+                                       const std::vector<u8>& driver_key, u32 unfinished_passes,
+                                       const std::function<void(u32, u32)>& progress) {
+    auto& db = Storage::DataBase::Instance();
+    // Sessions without the marker numbered permutations by first use and overwrote the files by
+    // name: a meta and its SPIR-V are separate writes, so an exit between them can pair one
+    // shader's meta with another's SPIR-V. Another translator may also have produced different
+    // SPIR-V. Only the numbered permutation files are dropped (once): pipeline keys and the
+    // profile stay. A kept key whose slot now holds another permutation makes the warm-up build
+    // that key with the new permutation's module; a draw of the new permutation with the same
+    // state computes that key and gets this pipeline, built with the key's saved vertex input,
+    // which is harmless with vertex input dynamic state (vk_graphics_pipeline.cpp). A key
+    // whose slot is gone is skipped.
+    size_t dropped = 0;
+    for (const auto type : {Storage::BlobType::ShaderMeta, Storage::BlobType::ShaderBinary}) {
+        for (const auto& name : db.ListBlobs(type)) {
+            db.Remove(type, name);
+            ++dropped;
+        }
+    }
+    std::printf("Pipeline startup: %zu saved shader files dropped for on-demand reads (%s), "
+                "pipeline keys kept\n",
+                dropped,
+                marker.empty()                       ? "no marker"
+                : marker == std::vector<u8>{0}       ? "disk shaders were off"
+                                                     : "another translator");
+    // gow3 (GOW3_PRECOMPILE_BOOT): the rebuild of the list the caller prepared
+    // (PreparePrecompileList), then its pipeline pass.
+    const bool rebuilt = RunPrecompileList(progress);
+    if (rebuilt) {
+        // gow3: the count of pipeline passes in a row that did not end is raised before this
+        // one and removed with the marker below, so a crash in the pass does not repeat at every
+        // start. An orderly exit in the middle of the pass leaves it raised too (a quit cannot
+        // be told from a crash), so two quits in a row also skip it once and the rest is built
+        // by draws. Skipped: the run is released, so the pass does not run.
+        if (SkipsPipelinePass(unfinished_passes)) {
+            std::printf("Precompile boot: the pipeline pass did not finish twice in a row; this "
+                        "start skips it\n");
+            precompile_boot.reset();
+        } else {
+            db.Save(Storage::BlobType::ShaderProfile, "pass_attempts",
+                    std::vector<u8>{u8(unfinished_passes + 1)});
+        }
+        db.Flush();
+        IndexDiskShaders();
+        // The pass's selections read programs from the store (DiskShadersActive).
+        disk_shaders = true;
+        BuildPrecompilePipelines(progress);
+    }
+    // The pass ended (or was skipped): the crash-loop count goes.
+    db.Remove(Storage::BlobType::ShaderProfile, "pass_attempts");
+    db.Save(Storage::BlobType::ShaderProfile, "disk_shaders", DiskShaderMarker());
+}
+
+// gow3: what both start paths do once the store is open with concurrent reads and disk shaders
+// are wanted (each caller checks that in its own order). The marker is read only from a store
+// CheckCacheProfile found compatible. A store with this build's marker is indexed. Otherwise the
+// list and its code are read before anything is dropped (PreparePrecompileList). When they are
+// not ready and renew_store_without_build is false, nothing is touched and it returns false.
+// Else the saved shader files are dropped for the rebuild (RebuildDiskShaders), also when it
+// cannot run. With this build's marker and a driver key, a recorded key that differs from it
+// rebuilds as well when the list is ready (DiskShaderStartOf). disk_shaders is set on every path
+// but that one. True when the files were dropped.
+bool PipelineCache::BeginDiskShaders(bool compatible, bool renew_store_without_build,
+                                     const std::vector<u8>& driver_key,
+                                     const std::function<void(u32, u32)>& progress) {
+    auto& db = Storage::DataBase::Instance();
+    std::vector<u8> marker, recorded_key, pass_attempts;
+    if (compatible) {
+        db.Load(Storage::BlobType::ShaderProfile, "disk_shaders", marker);
+        // A store from before the key has none, and the pass count is absent unless a pipeline
+        // pass started and did not end (RebuildDiskShaders): a Load would log the failed open.
+        const auto profile_blobs = db.ListBlobs(Storage::BlobType::ShaderProfile);
+        if (std::ranges::contains(profile_blobs, "pass_attempts")) {
+            db.Load(Storage::BlobType::ShaderProfile, "pass_attempts", pass_attempts);
+        }
+    }
+    const bool marker_equal = marker == DiskShaderMarker();
+    const bool key_recorded = !recorded_key.empty();
+    const bool key_equal = recorded_key == driver_key;
+    // The list is read first, on both paths, whenever a ready one would be rebuilt.
+    const bool list_ready = DiskShaderStartOf(marker_equal, key_recorded, key_equal, true) ==
+                                DiskShaderStart::Rebuild &&
+                            PreparePrecompileList(progress);
+    const auto start = DiskShaderStartOf(marker_equal, key_recorded, key_equal, list_ready);
+    if (start == DiskShaderStart::RenewWithoutBuild && !renew_store_without_build) {
+        return false;
+    }
+    const bool rebuild = start != DiskShaderStart::IndexOnly;
+    if (rebuild) {
+        // The key is recorded only for a list rebuilt.
+        RebuildDiskShaders(marker,
+                           start == DiskShaderStart::Rebuild ? driver_key : std::vector<u8>{},
+                           pass_attempts.empty() ? 0u : u32{pass_attempts[0]}, progress);
+    } else {
+        IndexDiskShaders();
+        // A count left with a marked store (a Remove that failed, a driver key back to the
+        // recorded one) must not count toward a later rebuild's skip.
+        if (!pass_attempts.empty()) {
+            db.Remove(Storage::BlobType::ShaderProfile, "pass_attempts");
+        }
+    }
+    disk_shaders = true;
+    return rebuild;
+}
+
+bool PipelineCache::DiskShadersWanted() const {
+    // gow3: GOW3_DISK_SHADERS=0 (or the toggle bit) translates every shader again, as before.
+    return EmulatorSettingsImpl::Flag("GOW3_DISK_SHADERS", true) &&
+           !Gow3Toggle::Disabled(Gow3Toggle::DiskShaders);
 }
 
 bool PipelineCache::DiskShadersActive() const {
@@ -1178,7 +1265,7 @@ void PipelineCache::IndexDiskShaders() {
         }
         const u64 hash = std::strtoull(name.substr(0, sep).c_str(), nullptr, 16);
         const auto idx = std::strtoul(name.c_str() + sep + 1, nullptr, 10);
-        if (hash && idx < 64) {
+        if (hash && idx < Precompile::MaxPermutations) {
             disk_permutations[hash].push_back(u32(idx));
         }
     }
@@ -1236,12 +1323,8 @@ bool PipelineCache::LoadDiskProgram(u64 hash) {
         // Not CompileSPV, which asserts: a saved blob the driver refuses is translated again.
         std::vector<u32> code(spv.size() / sizeof(u32));
         std::memcpy(code.data(), spv.data(), spv.size());
-        const vk::ShaderModuleCreateInfo module_info{
-            .codeSize = code.size() * sizeof(u32),
-            .pCode = code.data(),
-        };
-        const auto [module_result, module] = instance.GetDevice().createShaderModule(module_info);
-        if (module_result != vk::Result::eSuccess || !module) {
+        const auto module = TryCreateShaderModule(code);
+        if (!module) {
             reject();
             continue;
         }
@@ -1522,6 +1605,62 @@ bool PipelineCache::MergeWarmStage(WarmStage& stage) {
         stage.result = stage.module;
     }
     stage.info = &program.info;
+    return true;
+}
+
+// gow3 (GOW3_PRECOMPILE_BOOT): a module from SPIR-V without CompileSPV's assert; null when the
+// driver refuses it.
+vk::ShaderModule PipelineCache::TryCreateShaderModule(std::span<const u32> spv) {
+    const vk::ShaderModuleCreateInfo module_info{
+        .codeSize = spv.size() * sizeof(u32),
+        .pCode = spv.data(),
+    };
+    const auto [module_result, module] = instance.GetDevice().createShaderModule(module_info);
+    return module_result == vk::Result::eSuccess ? module : vk::ShaderModule{};
+}
+
+// gow3 (GOW3_PRECOMPILE_BOOT): as a merge into a program the game already uses, at the index the
+// game's own translation would take, so the store's names and pipeline keys stay those the game
+// would write; the SPIR-V before the meta, as the shader compiler writes them.
+bool PipelineCache::InsertPassVariant(u64 hash, std::vector<u32>&& spv,
+                                      Shader::StageSpecialization&& spec,
+                                      bool& inserted_out) {
+    const auto it_pgm = program_cache.find(hash);
+    if (it_pgm == program_cache.end() || it_pgm->second->pending) {
+        return false; // a pending translation takes the next index
+    }
+    Program& program = *it_pgm->second;
+    spec.info = &program.info;
+    const auto it = std::ranges::find(program.modules, spec, &Program::Module::spec);
+    if (it != program.modules.end()) {
+        inserted_out = false;
+        return true;
+    }
+    const size_t index = NewPermutationIndex(program);
+    if (index >= Precompile::MaxPermutations) {
+        return false; // the entry build's Translate never reads an index this high
+    }
+    // A shader patch for this permutation replaces the translation: CompileModule and the
+    // async build load it, so the game builds it.
+    const auto hw_stage = program.info.hw_stage;
+    if (EmulatorSettings.IsPatchShaders() && GetShaderPatch(hash, hw_stage, index, "spv")) {
+        return false;
+    }
+    // Not CompileSPV, which asserts: a module the driver refuses is left to the game.
+    const auto module = TryCreateShaderModule(spv);
+    if (!module) {
+        return false;
+    }
+    Vulkan::SetObjectName(instance.GetDevice(), module, GetShaderName(hw_stage, hash, index));
+    RegisterShaderBinary(std::move(spv), hash, index);
+    RegisterShaderMeta(program.info, spec.fetch_shader_data, spec, HashCombine(hash, u64(index)),
+                       index);
+    {
+        std::unique_lock lock{programs_mutex};
+        program.InsertPermut(module, std::move(spec), index);
+    }
+    disk_stats.compiled += DiskShadersActive();
+    inserted_out = true;
     return true;
 }
 
