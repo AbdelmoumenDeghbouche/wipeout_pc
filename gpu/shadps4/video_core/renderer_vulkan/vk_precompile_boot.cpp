@@ -225,33 +225,62 @@ public:
     }
 
     /// Names the entry's programs (none for null) as being translated, before it starts;
-    /// false when the file cannot be written.
+    /// false when the file cannot be written. The file is opened on the first call and stays
+    /// open: the earlier programs are written once, then each call rewrites the lines after
+    /// them in place, every line the same length (a hash, or blanks for a slot without a program).
     [[nodiscard]] bool Enter(const RecordedKey* key) {
-        std::FILE* file = std::fopen(path.c_str(), "w");
         if (!file) {
-            return false;
-        }
-        bool written = true;
-        const auto put = [&](u64 hash) {
-            written &= std::fprintf(file, "%016llx\n", static_cast<unsigned long long>(hash)) > 0;
-        };
-        std::ranges::for_each(earlier, put);
-        if (key) {
-            for (const auto& stage : key->stages) {
-                put(stage.hash);
+            file = std::fopen(path.c_str(), "w");
+            if (!file) {
+                return false;
+            }
+            for (const u64 hash : earlier) {
+                if (std::fprintf(file, "%016llx\n", static_cast<unsigned long long>(hash)) <= 0) {
+                    Close();
+                    return false;
+                }
+            }
+            if (std::fflush(file) != 0 || (entry_offset = std::ftell(file)) < 0) {
+                Close();
+                return false;
             }
         }
-        return std::fclose(file) == 0 && written;
+        // Always ListStages lines: an earlier entry with more stages leaves no line behind.
+        std::string lines;
+        for (size_t slot = 0; slot < ListStages; ++slot) {
+            const u64 hash = key && slot < key->stages.size() ? key->stages[slot].hash : 0;
+            // A zero hash is never written: Skip treats every written hash as a crashed program.
+            lines += hash ? fmt::format("{:016x}\n", hash) : std::string(16, ' ') + '\n';
+        }
+        return std::fseek(file, entry_offset, SEEK_SET) == 0 &&
+               std::fwrite(lines.data(), 1, lines.size(), file) == lines.size() &&
+               std::fflush(file) == 0;
     }
 
     /// The rebuild ended: nothing to skip next time.
-    void Finish() const {
+    void Finish() {
+        Close();
         std::remove(path.c_str());
     }
 
+    CrashMarker(const CrashMarker&) = delete;
+    CrashMarker& operator=(const CrashMarker&) = delete;
+    ~CrashMarker() {
+        Close();
+    }
+
 private:
+    void Close() {
+        if (file) {
+            std::fclose(file);
+            file = nullptr;
+        }
+    }
+
     std::string path;
     std::set<u64> earlier;
+    std::FILE* file = nullptr;
+    long entry_offset = 0; ///< where the lines of the entry in progress start
 };
 
 u64 PeakMemoryMiB() {
