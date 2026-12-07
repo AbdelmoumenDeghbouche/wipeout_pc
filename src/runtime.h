@@ -97,6 +97,9 @@ void runtime_audio_report(void);
 int runtime_music_bgm(float *pcm, int frames, int channels);
 /* A game file opened (runtime_file.c): its sound banks tell menus from races (#66). */
 void runtime_music_scene(const char *guest_path);
+/* The team the player selected, by folder name (teams/<team>/ in the music folder);
+ * NULL for none. That team's songs replace the race pool in its races. */
+void runtime_music_set_team(const char *name);
 /* A touchpad click (runtime_pad.c): in a race it also skips the player's song (#242). */
 void runtime_music_skip_key(void);
 uintptr_t runtime_pad_resolve(const char *name);

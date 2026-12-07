@@ -52,6 +52,21 @@ static char played_path[1100];
 static size_t menu_songs;        /* songs in any group's subfolder */
 static size_t group_songs[GROUPS];
 static long group_last[GROUPS]={-1,-1,-1,-1,-1}; /* #182: each group's last song started */
+/* Team pools: songs under teams/<team>/ in the music folder are GROUP_RACE songs tagged with
+ * their team; they fit only while that team is the selected one (team_pool). A mode subfolder
+ * inside a team's folder (teams/<team>/zone/ and friends) tags its songs with that mode too:
+ * they are the team's pool for that mode. The selection comes from <music>/current_team.txt,
+ * re-read at every race load, until a game-memory watch sets it through
+ * runtime_music_set_team. */
+#define MAX_TEAMS 32
+static char team_names[MAX_TEAMS][40];
+static size_t team_songs[MAX_TEAMS];              /* a team's songs outside any mode subfolder */
+static size_t team_mode_songs[MAX_TEAMS][GROUPS]; /* a team's songs per mode subfolder */
+static size_t team_files;        /* songs in any team's subfolder */
+static int team_count;
+static unsigned char *song_team;  /* per file: team index + 1, 0 = no team */
+static unsigned char *song_tmode; /* per file: its mode subfolder's group, 0 = none */
+static volatile int current_team=-1; /* team index, -1 = none selected */
 static volatile int mode;        /* GROUP_ZONE..GROUP_DETONATOR from the mode's sound banks, else 0 */
 static volatile int in_race;     /* the game loaded a race's sound banks, not the menus' */
 static volatile unsigned loads;  /* sound bank loads of a race or the menus: a loading screen */
@@ -109,13 +124,30 @@ static char *display_name(const char *path) {
  * menus when there is no menu/ folder. A scene without songs has the game's music (#220: with only
  * menu/ songs, they played in the races too). */
 static int scene_group(void) { return !in_race ? GROUP_MENU : group_songs[mode] ? mode : GROUP_RACE; }
+/* The team pool a race draws from, most specific first: 1 = the selected team's songs for
+ * this race's mode, 2 = its songs for any race. 0 = no team pool: the mode's own folder or
+ * the generic race pool plays, as without a selection. The menus never draw from a team. */
+static int team_pool(void) {
+    if (!in_race || current_team<0) return 0;
+    if (mode && team_mode_songs[current_team][mode]) return 1;
+    if (team_songs[current_team]) return 2;
+    return 0;
+}
 static int fits(size_t file) {
+    if (song_team && song_team[file]) {
+        const int pool=team_pool();
+        if (!pool || song_team[file]!=(unsigned char)(current_team+1)) return 0;
+        return pool==1 ? song_tmode[file]==(unsigned char)mode : !song_tmode[file];
+    }
+    if (team_pool()) return 0; /* a team pool is playing: only its songs fit */
     const int group=scene_group();
     return menu_song[file]==group || (group==GROUP_MENU && !group_songs[GROUP_MENU] && menu_song[file]==GROUP_RACE);
 }
 static int scene_has_songs(void) {
+    if (team_pool()) return 1;
     const int group=scene_group();
-    return group_songs[group] || (group==GROUP_MENU && group_songs[GROUP_RACE]);
+    if (group==GROUP_RACE) return group_songs[GROUP_RACE]>team_files;
+    return group_songs[group] || (group==GROUP_MENU && group_songs[GROUP_RACE]>team_files);
 }
 /* The play order from `first` on (under lock): shuffled, or the list's order. */
 static void arrange(int shuffle, size_t first) {
@@ -262,8 +294,10 @@ static void *decode(void *unused) {
         names=malloc(file_count*sizeof(*names));
         order=malloc(file_count*sizeof(*order));
         menu_song=calloc(file_count,1);
+        song_team=calloc(file_count,1);
+        song_tmode=calloc(file_count,1);
         played=calloc(file_count,1);
-        if (!names || !order || !menu_song || !played) file_count=0;
+        if (!names || !order || !menu_song || !song_team || !song_tmode || !played) file_count=0;
         const size_t root=strlen(dir);
         for (size_t i=0;i<file_count;++i) {
             if (!(names[i]=display_name(files[i]))) names[i]=files[i];
@@ -271,6 +305,25 @@ static void *decode(void *unused) {
             for (int g=1;g<GROUPS;++g) {
                 const size_t n=strlen(group_folders[g]);
                 if (sub[0]=='/' && !strncasecmp(sub+1,group_folders[g],n) && sub[1+n]=='/') menu_song[i]=(unsigned char)g;
+            }
+            if (sub[0]=='/' && !strncasecmp(sub+1,"teams/",6) && strchr(sub+7,'/')) {
+                char name[40]; size_t n=0;
+                const char *p=sub+7;
+                for (; *p && *p!='/' && n<sizeof(name)-1; ++p) name[n++]=(char)tolower((unsigned char)*p);
+                name[n]=0;
+                int t=0; while (t<team_count && strcmp(team_names[t],name)) ++t;
+                if (t==team_count && team_count<MAX_TEAMS) { snprintf(team_names[team_count],sizeof(team_names[0]),"%s",name); ++team_count; }
+                if (t<MAX_TEAMS) {
+                    song_team[i]=(unsigned char)(t+1); ++team_files;
+                    int tagged=0;
+                    if (*p=='/') { /* a mode subfolder inside the team's folder? */
+                        for (int g=GROUP_ZONE;g<GROUPS && !tagged;++g) {
+                            const size_t m=strlen(group_folders[g]);
+                            if (!strncasecmp(p+1,group_folders[g],m) && p[1+m]=='/') { song_tmode[i]=(unsigned char)g; ++team_mode_songs[t][g]; tagged=1; }
+                        }
+                    }
+                    if (!tagged) ++team_songs[t];
+                }
             }
             ++group_songs[menu_song[i]];
             menu_songs+=menu_song[i]!=GROUP_RACE;
@@ -282,6 +335,12 @@ static void *decode(void *unused) {
     for (int g=1;g<GROUPS;++g)
         if (group_songs[g]) printf("Music: %zu of them in %s/ play in the %s\n",group_songs[g],group_folders[g],
                                    g==GROUP_MENU ? "menus" : group_folders[g]);
+    for (int t=0;t<team_count;++t) {
+        printf("Music: %zu of them in teams/%s/ play for %s\n",team_songs[t],team_names[t],team_names[t]);
+        for (int g=GROUP_ZONE;g<GROUPS;++g)
+            if (team_mode_songs[t][g]) printf("Music: %zu of them in teams/%s/%s/ play for %s in %s\n",
+                                              team_mode_songs[t][g],team_names[t],group_folders[g],team_names[t],group_folders[g]);
+    }
     srand((unsigned)time(NULL));
     pthread_mutex_lock(&lock);
     load_played();
@@ -372,6 +431,123 @@ void runtime_music_skip_key(void) {
     if (in_race && gow3gpu_music_on() && scene_has_songs()) runtime_music_step(1);
 }
 
+/* The selected team by folder name ("piranha"), or NULL for none. The game-memory watch
+ * calls this once it can read the selection; until then read_team_file drives it. */
+void runtime_music_set_team(const char *name) {
+    int team=-1;
+    if (name) for (int t=0;t<team_count;++t) if (!strcasecmp(team_names[t],name)) { team=t; break; }
+    if (team!=current_team) {
+        current_team=team;
+        if (team>=0) printf("Music: team %s selected\n",team_names[team]);
+    }
+}
+/* <music>/current_team.txt holds the selected team's folder name; a missing or empty
+ * file means no team. Re-read at every race load, so editing it between races switches
+ * the pool without restarting the game. */
+static void read_team_file(void) {
+    char path[1100], name[40];
+    snprintf(path,sizeof(path),"%s/current_team.txt",dir);
+    FILE *f=fopen(path,"r");
+    if (!f) { runtime_music_set_team(NULL); return; }
+    name[0]=0;
+    if (fgets(name,sizeof(name),f)) {
+        name[strcspn(name,"\r\n")]=0;
+        for (char *p=name; *p; ++p) *p=(char)tolower((unsigned char)*p);
+        size_t n=strlen(name);
+        while (n && (name[n-1]==' ' || name[n-1]=='\t')) name[--n]=0;
+    }
+    fclose(f);
+    runtime_music_set_team(name[0] ? name : NULL);
+}
+
+/* The selected team's name, as the game itself spells it ("Piranha", "AG_Systems",
+ * "EG-X"), sits at 0x1012828 in the image's data (found by diffing memory dumps of
+ * Piranha/Qirex/Feisar/Piranha race loads, 2026-11-29: the string followed the ship
+ * in all four). Read at every race load, normalized to the folder spelling
+ * (lowercase, spaces/'_' as '-', u-umlaut (0xc3 0xbc) as 'u') and handed to runtime_music_set_team. When
+ * the read finds nothing usable, current_team.txt drives the pool as before. */
+static void watch_team(void) {
+    unsigned char *image=runtime_image_base();
+    if (image && runtime_image_size()>0x1012828+32) {
+        const unsigned char *raw=image+0x1012828;
+        char name[40]; size_t n=0;
+        for (size_t i=0;i<31 && raw[i];++i) {
+            unsigned char c=raw[i];
+            if (c>='A' && c<='Z') c=(unsigned char)(c-'A'+'a');
+            if ((c>='a' && c<='z') || (c>='0' && c<='9')) { if (n<sizeof(name)-1) name[n++]=(char)c; }
+            else if (c==' ' || c=='-' || c=='_') { if (n && name[n-1]!='-' && n<sizeof(name)-1) name[n++]='-'; }
+            else if (c==0xc3 && raw[i+1]==0xbc) { if (n<sizeof(name)-1) name[n++]='u'; ++i; }
+            else break;
+        }
+        while (n && name[n-1]=='-') --n;
+        name[n]=0;
+        /* Wipeout 2048 uses the same team-name address, but its names carry a
+         * "2048" suffix ("Qirex2048", "AG_Systems2048" - seen in the Deck dump
+         * session log, 2026-11-30). Strip it so 2048 races use the HD pools. */
+        if (n>4 && !strcmp(name+n-4,"2048")) { n-=4; while (n && name[n-1]=='-') --n; name[n]=0; }
+        if (n) {
+            static char last[40];
+            if (strcmp(last,name)) { strcpy(last,name); printf("Music: game team is %s\n",name); }
+            runtime_music_set_team(name);
+            return;
+        }
+    }
+    read_team_file();
+}
+
+/* The race's event type name ("SPEED LAP", "ELIMINATOR", "ZONE", ...) sits at
+ * 0xcfd34c in the image's data (found by diffing memory dumps of Speed Lap /
+ * Eliminator / Speed Lap / Eliminator race loads, 2026-11-29: the buffer named
+ * the event in all four). The sound banks alone cannot detect Eliminator - an
+ * HD Eliminator race loads only the track's env bank - so at every race load
+ * the name is read and the mode set from it. Zone and Detonator keep their
+ * bank detection; this only adds what the banks miss.
+ *
+ * The name buffer turned out to be a frontend copy that can be STALE: in
+ * sessions that start with a campaign race it kept saying "ELIMINATOR"
+ * through later Single Race and Speed Lap loads (the string "SPEED LAP" was
+ * nowhere in memory during a solo lap), and one session read a bare number
+ * ("21") for a campaign Eliminator. The selection struct beside the team
+ * name carries a numeric event code at 0x101280c that matched the gameplay
+ * in all 15 dumps checked (2026-11-29): 8 = Eliminator, 10 = Speed Lap,
+ * 3 = Single Race. Where the code is one of those verified values it
+ * outranks the name - 8 sets Eliminator, 3/10 clear it - and any other
+ * value falls back to the name as before. */
+static void watch_event(void) {
+    unsigned char *image=runtime_image_base();
+    if (!image) return;
+    unsigned code=0; int have_code=0;
+    if (runtime_image_size()>0x101280c+4) {
+        memcpy(&code,image+0x101280c,sizeof(code));
+        have_code=1;
+        static unsigned last_code;
+        if (code!=last_code) { last_code=code; printf("Music: game mode code is %u\n",code); }
+    }
+    /* Wipeout 2048 carries its own event codes at this same address (Deck
+     * session, 2026-11-30): 4007049518 in every 2048 Single Race load,
+     * 1481623409 in both Combat loads of a Race/Combat/Race/Combat run,
+     * and 1017715749 in a Zone load (Zone also routes via env0_zone.bnk). */
+    if (have_code && (code==8 || code==1481623409u)) { mode=GROUP_ELIMINATOR; return; }
+    if (have_code && code==1017715749u) { mode=GROUP_ZONE; return; }
+    if (have_code && (code==3 || code==10 || code==4007049518u)) { mode=GROUP_RACE; return; }
+    if (runtime_image_size()<=0xcfd34c+32) return;
+    const unsigned char *raw=image+0xcfd34c;
+    char name[32]; size_t n=0;
+    for (size_t i=0;i<31 && raw[i];++i) {
+        unsigned char c=raw[i];
+        if ((c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c==' ') { if (n<sizeof(name)-1) name[n++]=(char)c; }
+        else break;
+    }
+    while (n && name[n-1]==' ') --n;
+    name[n]=0;
+    if (!n) return;
+    static char last[32];
+    if (strcmp(last,name)) { strcpy(last,name); printf("Music: game event is %s\n",name); }
+    if (!strcmp(name,"ELIMINATOR")) mode=GROUP_ELIMINATOR;
+    else if (!strcmp(name,"ZONE")) mode=GROUP_ZONE;
+    else if (!strcmp(name,"DETONATOR")) mode=GROUP_DETONATOR;
+}
+
 void runtime_music_scene(const char *guest_path) {
     const char *env=strstr(guest_path,"/audio/sound/") ? strstr(guest_path,"/env") : NULL;
     const int was=in_race, was_mode=mode;
@@ -387,9 +563,12 @@ void runtime_music_scene(const char *guest_path) {
         mode=GROUP_ZONE;
     else if (!strcmp(name,"speech_elim.bnk")) mode=GROUP_ELIMINATOR;
     else if (!strcmp(name,"speech_det.bnk") || !strcmp(name,"weapons_det.bnk") || !strcmp(name,"env0_det.bnk")) mode=GROUP_DETONATOR;
-    if ((in_race!=was || mode!=was_mode) && menu_songs) {
+    if (in_race && !was) { watch_team(); watch_event(); }
+    if ((in_race!=was || mode!=was_mode) && (menu_songs || team_files)) {
         const int group=scene_group();
         if (!scene_has_songs()) printf("Music: the game's music from now on\n");
+        else if (team_pool()==1) printf("Music: %s %s songs from now on\n",team_names[current_team],group_folders[mode]);
+        else if (team_pool()) printf("Music: %s songs from now on\n",team_names[current_team]);
         else printf("Music: %s songs from now on\n",group==GROUP_RACE ? "race" : group_folders[group]);
     }
 }
