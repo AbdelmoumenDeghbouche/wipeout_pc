@@ -378,7 +378,9 @@ bool Instance::CreateDevice(bool needs_swapchain) {
         feature_chain.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 &&
         feature_chain.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries &&
         add_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
-    maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    // gow3: GOW3_NO_MAINTENANCE8=1 takes the copy paths of GPUs without it (Intel Arc, #251) on any GPU.
+    maintenance_8 = !std::getenv("GOW3_NO_MAINTENANCE8") &&
+                    add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
     attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {
         attachment_feedback_loop =
