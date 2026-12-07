@@ -179,8 +179,9 @@ public:
     /// Retrieves the depth target with specified properties
     [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
-    /// gow3: whether UpdateImage has nothing to do for this image (its fast path).
-    [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
+    /// gow3: whether UpdateImage has nothing to do for this image (its fast path), sampled
+    /// from level view_base.
+    [[nodiscard]] bool IsUpToDate(ImageId image_id, u32 view_base) const {
         const Image& image = slot_images[image_id];
         const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                               .load(std::memory_order_acquire);
@@ -188,13 +189,15 @@ public:
         constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
         constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
         return (flags & (Dirty | Registered | Aliased)) == Registered &&
+               image.stale_levels <= view_base &&
                !has_backing_writes.load(std::memory_order_acquire) &&
                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
                image.lru_touched_tick == gc_tick;
     }
 
     /// Updates image contents if it was modified by CPU.
-    void UpdateImage(ImageId image_id) {
+    /// view_base: the base level of the view about to sample it (RefreshImage).
+    void UpdateImage(ImageId image_id, u32 view_base = 0) {
         // gow3: a clean image already tracked and touched in this GC period needs nothing.
         // Every texture binding comes here; the mutex (shared with the fault handlers of the
         // guest threads) was ~3% of the GPU thread. Flags are read atomically: an invalidation
@@ -208,6 +211,7 @@ public:
             // Images sharing memory with another take the locked path: SynchronizeAlias.
             constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
             if ((flags & (Dirty | Registered | Aliased)) == Registered &&
+                image.stale_levels <= view_base &&
                 !has_backing_writes.load(std::memory_order_acquire) &&
                 image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
                 image.lru_touched_tick == gc_tick) {
@@ -219,7 +223,7 @@ public:
         Image& image = slot_images[image_id];
         TrackImageUnlessDeferred(image_id);
         TouchImage(image);
-        RefreshImage(image);
+        RefreshImage(image, 0, view_base);
         SynchronizeAlias(image_id);
     }
 
@@ -243,7 +247,7 @@ public:
     [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
 
     /// Reuploads image contents.
-    void RefreshImage(Image& image, u32 first_mip = 0);
+    void RefreshImage(Image& image, u32 first_mip = 0, u32 view_base = 0);
 
     /// Retrieves the sampler that matches the provided S# descriptor.
     /// extra_lod_bias: gow3, added to the S#'s bias (reduced scene rendering).
