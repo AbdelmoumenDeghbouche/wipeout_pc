@@ -447,9 +447,23 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
 
 void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                                   const VideoCore::Buffer* buffer, u64 offset) {
-    const u32 num_mips = std::min(src->info.resources.levels, dst->info.resources.levels);
+    // gow3 (#251): without VK_KHR_maintenance8 (Intel Arc) every depth <-> colour copy comes here, and a
+    // 2048 Zone race copies a 1-layer image into a 4-layer one. As CopyImage does, the copy takes the
+    // layers and the area both images have (mip 0), where an assert stopped the game.
     const u32 num_layers = std::min(src->info.resources.layers, dst->info.resources.layers);
-    ASSERT(src->info.resources.layers == dst->info.resources.layers && num_mips == 1);
+    const vk::Extent3D extent{std::min(src->info.size.width, dst->info.size.width),
+                              std::min(src->info.size.height, dst->info.size.height),
+                              std::min(src->info.size.depth, dst->info.size.depth)};
+    if (src->info.resources.layers != dst->info.resources.layers ||
+        src->info.resources.levels != 1 || dst->info.resources.levels != 1) [[unlikely]] {
+        static bool told = false;
+        if (!std::exchange(told, true)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Depth/colour copy through a buffer: {} of {} and {} layers, mip 0 of {} and {}",
+                        num_layers, src->info.resources.layers, dst->info.resources.layers,
+                        src->info.resources.levels, dst->info.resources.levels);
+        }
+    }
 
     SetBackingSamples(dst, dst->info.num_samples, false);
     SetBackingSamples(src, src->info.num_samples);
@@ -465,7 +479,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
             .layerCount = num_layers,
         },
         .imageOffset = {0, 0, 0},
-        .imageExtent = {src->info.size.width, src->info.size.height, src->info.size.depth},
+        .imageExtent = extent,
     };
     const auto copy_size = BufferImageCopySize(buffer_copy, src->info.pixel_format);
 
