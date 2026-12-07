@@ -1959,7 +1959,7 @@ class Launcher:
         self.play_button.pack(side='right', padx=(self.px(10), self.px(24)), pady=self.px(11))
         self.save_button = ttk.Button(bar, text=_('Save', 'Сохранить'), command=self.save, state='disabled')
         self.save_button.pack(side='right', pady=self.px(11))
-        if WINDOWS:  # next to Save: on the Advanced page players did not find it
+        if can_update():  # next to Save (on the Advanced page players did not find it); Linux: the AppImage
             ttk.Button(bar, text=_('Check for updates', 'Проверить обновления'),
                        command=lambda: threading.Thread(target=self.check_update, args=(True,), daemon=True).start()
                        ).pack(side='right', padx=self.px((0, 6)), pady=self.px(11))
