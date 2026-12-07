@@ -205,7 +205,7 @@ static DWORD WINAPI start_watch_thread(LPVOID unused) {
     dump_threads();
     return 0;
 }
-/* GOW3_PROFILE=1: sample every thread's instruction pointer every 5 ms and print the hottest
+/* GOW3_SAMPLE_PROFILE=1 (not GOW3_PROFILE: that is the launcher's save profile, #162): sample every thread's instruction pointer every 5 ms and print the hottest
  * addresses of each 5-second window (guest offsets, or host module+offset).
  * ponytail: suspends all threads per sample (slows the game a little); fine for finding hot loops. */
 /* Guest instructions that hit GPU write tracking, counted while profiling (racy counts are fine). */
@@ -1561,7 +1561,7 @@ int main(int argc, char **argv) {
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
 #ifdef _WIN32
     atexit(report_exit_caller); /* registered last, so it runs first */
-    if ((profiling=getenv("GOW3_PROFILE")!=NULL)) CloseHandle(CreateThread(NULL,0,profiler_thread,NULL,0,NULL));
+    if ((profiling=getenv("GOW3_SAMPLE_PROFILE")!=NULL)) CloseHandle(CreateThread(NULL,0,profiler_thread,NULL,0,NULL));
     if (gpu_enabled && getenv("GOW3_CPU_PROFILE") && getenv("GOW3_CPU_PROFILE")[0]=='1')
         CloseHandle(CreateThread(NULL,0,cpu_profiler_thread,NULL,0,NULL));
 #endif
