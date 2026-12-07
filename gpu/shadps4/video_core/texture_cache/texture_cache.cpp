@@ -1276,6 +1276,9 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 if (merged_image_id) {
                     trace("left:copymip");
                     auto& merged_image = slot_images[merged_image_id];
+                    if (cache_image.stale_levels != 0) {
+                        RefreshImage(cache_image); // gow3: all its levels are copied
+                    }
                     runtime.CopyMip(&cache_image, &merged_image, mip, slice);
                     FreeImage(cache_image_id);
                     return {merged_image_id, -1, -1};
@@ -1331,6 +1334,9 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& new_image = slot_images[new_image_id];
 
     RefreshImage(new_image);
+    if (src_image.stale_levels != 0) {
+        RefreshImage(src_image); // gow3: all its levels are copied
+    }
     runtime.CopyImage(&src_image, &new_image);
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
@@ -1661,7 +1667,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
         }
     }
     if (refresh) {
-        UpdateImage(image_id);
+        UpdateImage(image_id, desc.type == BindingType::Storage ? 0 : desc.view_info.range.base.level);
     }
     if (desc.type == BindingType::Storage) {
         PublishAliasWrite(image_id);
@@ -1775,7 +1781,11 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
     return image.FindView(desc.view_info, false);
 }
 
-void TextureCache::RefreshImage(Image& image, u32 first_mip) {
+void TextureCache::RefreshImage(Image& image, u32 first_mip, u32 view_base) {
+    // gow3: levels left out of the last upload are read once a use needs them.
+    if (image.stale_levels > view_base) {
+        image.flags |= ImageFlagBits::CpuDirty;
+    }
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.guest_samples > 1) {
         return;
     }
@@ -1811,7 +1821,19 @@ void TextureCache::RefreshImage(Image& image, u32 first_mip) {
     const bool is_gpu_modified = True(image.flags & ImageFlagBits::GpuModified);
     const bool is_gpu_dirty = True(image.flags & ImageFlagBits::GpuDirty);
 
-    Gow3Stats::image_upload_bytes.fetch_add(image.info.guest_size, std::memory_order_relaxed);
+    // gow3 (DeferStreamedImageTracking): WipEout streams the top level of its big track textures (16-64
+    // MB of 21-87 MB) during the race start, and samples them from level 1 or 2 until it is done.
+    // Each streamed write re-uploaded the whole texture (up to 3 times a flip, 0.3-2 GB a flip).
+    // A refresh for a view from level N > 0 uploads from N: levels above are read when a view
+    // needs them. Only for images the GPU never wrote: their guest memory holds every level.
+    u32 skip = 0;
+    if (first_mip == 0 && view_base < num_mips &&
+        False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::Aliased)) &&
+        !Gow3Toggle::Disabled(Gow3Toggle::DeferStreamedImageTracking)) {
+        skip = view_base;
+        first_mip = skip;
+    }
+    image.stale_levels = skip;
     boost::container::small_vector<vk::BufferImageCopy, 14> image_copies;
     for (u32 m = first_mip; m < num_mips; m++) {
         const u32 width = std::max(image.info.size.width >> m, 1u);
@@ -1856,8 +1878,7 @@ void TextureCache::RefreshImage(Image& image, u32 first_mip) {
 
     ImageInfo upload_info = image.info;
     u32 source_offset = 0;
-    bool compact = first_mip != 0 && !image.info.props.is_block &&
-                   image.info.resources.layers == 1 && image.info.size.depth == 1 &&
+    bool compact = first_mip != 0 && image.info.resources.layers == 1 && image.info.size.depth == 1 &&
                    image.info.mips_layout[first_mip].offset % instance.StorageMinAlignment() == 0;
     if (compact && AmdGpu::IsMacroTiled(image.info.array_mode)) {
         const auto [macro_pitch, macro_height] =
@@ -1872,9 +1893,10 @@ void TextureCache::RefreshImage(Image& image, u32 first_mip) {
             }
             return w < macro_pitch || h < macro_height;
         };
-        // A dispatch uses one tiling mode. Keep the old path for a mixed macro/micro range.
-        compact = micro_mip(first_mip) == micro_mip(num_mips - 1);
-        if (compact && micro_mip(first_mip)) {
+        // A dispatch uses one tiling mode. A range that starts macro-tiled keeps the image's, as
+        // the whole upload does for every level (gow3: also a mixed range).
+        // Block formats keep it too: micro_mip counts pixels, the tile extents elements.
+        if (!image.info.props.is_block && micro_mip(first_mip)) {
             switch (AmdGpu::GetMicroTileMode(image.info.tile_mode)) {
             case AmdGpu::MicroTileMode::Thin:
                 upload_info.tile_mode = AmdGpu::TileMode::Thin1DThin;
@@ -1906,6 +1928,7 @@ void TextureCache::RefreshImage(Image& image, u32 first_mip) {
             upload_info.mips_layout[mip].offset -= source_offset;
         }
     }
+    Gow3Stats::image_upload_bytes.fetch_add(upload_info.guest_size, std::memory_order_relaxed);
     const u64 upload_charge = compact ? runtime.GetStagingPool().UploadReservationBytes(
                                             upload_info.guest_size, instance.StorageMinAlignment())
                                       : upload_info.guest_size;

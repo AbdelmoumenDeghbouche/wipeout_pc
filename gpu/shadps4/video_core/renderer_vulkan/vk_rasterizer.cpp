@@ -1710,7 +1710,7 @@ bool Rasterizer::TexturesBindableOnHelper(const Shader::Info& stage,
             image_id = depth_image_id;
             image = &texture_cache.GetImage(image_id);
         }
-        if (image->binding.needs_rebind || !texture_cache.IsUpToDate(image_id) ||
+        if (image->binding.needs_rebind || !texture_cache.IsUpToDate(image_id, tsharp.base_level) ||
             scene_targets->Tracks(image->image_uid) ||
             (upscaler->Enabled() && upscaler->RedirectsSampled(image_id))) {
             return false;
@@ -2910,7 +2910,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const u64* hashe
             texture_cache.GetAssociatedDepth(texture_cache.GetImage(entry.found_id)) ==
             (entry.found_id != entry.id ? entry.id : VideoCore::ImageId{});
         if (image.backing != entry.backing || !redirect_ok || image.binding.needs_rebind ||
-            image.binding.is_target || !texture_cache.IsUpToDate(entry.id) ||
+            image.binding.is_target || !texture_cache.IsUpToDate(entry.id, entry.range.base.level) ||
             (entry.proxy ? !proxies_on ||
                                !scene_targets->ProxyCurrent(image, entry.range.base.level,
                                                             entry.range.extent.levels)

@@ -164,6 +164,8 @@ public:
     u64 cpu_dirty_flip = ~0ULL;
     /// gow3: left unprotected until a flip after cpu_dirty_flip (DeferStreamedImageTracking).
     bool track_deferred = false;
+    /// gow3: levels below this one were left out of the last upload (RefreshImage).
+    u32 stale_levels = 0;
     BackingImage* backing{};
     /// gow3: gc tick of the last LRU touch; skips the LRU list (a cache miss) when current.
     mutable u64 lru_touched_tick = ~0ULL;

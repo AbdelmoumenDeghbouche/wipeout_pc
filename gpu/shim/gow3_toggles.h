@@ -82,6 +82,8 @@ enum : std::uint64_t {
     /// An image only the CPU writes, written again in the flip it was re-uploaded in (a texture
     /// the game streams into while draws bind it), stays unprotected until the next flip instead
     /// of being re-protected and re-uploaded whole at every bind (TextureCache::InvalidateMemory).
+    /// Also: a texture sampled from a base level above 0 (a top level still streaming) is
+    /// uploaded from that level; the levels above wait for a view that needs them (RefreshImage).
     DeferStreamedImageTracking = 1ull << 59,
     /// Up to 512 GPU readbacks pending instead of 64; when full, only the oldest is waited for
     /// instead of the whole GPU (TextureCache::ProcessDownloadImages).
