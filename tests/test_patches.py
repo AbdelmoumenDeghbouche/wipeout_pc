@@ -437,6 +437,7 @@ class HalfResolutionTests(unittest.TestCase):
                                  'Native 4K rendering (no checkerboard)',
                                  'Skip the autosave notice', 'Bug Fix - Startup Hang', 'Bug Fix - Effects above 60 FPS', 'Bug Fix - Engine trail above 60 FPS',
                                  'Bug Fix - Zone crash above 60 FPS', 'Bug Fix - Zone points above 60 FPS',
+                                 'Bug Fix - Zone ship jitter',
                                  'Bug Fix - Model slots', 'Cheat - Unlock all HD and Fury events',
                                  'Cheat - Top rank in 2048', 'Cheat - Unlock all ships',
                                  'Cheat - Van Uber team (owned DLC)', 'Cheat - VR ships outside VR'])
@@ -445,7 +446,7 @@ class HalfResolutionTests(unittest.TestCase):
                          ['Native 4K rendering (no checkerboard)', 'Bug Fix - Startup Hang',
                           'Bug Fix - Effects above 60 FPS', 'Bug Fix - Engine trail above 60 FPS',
                           'Bug Fix - Zone crash above 60 FPS', 'Bug Fix - Zone points above 60 FPS',
-                          'Bug Fix - Model slots'])
+                          'Bug Fix - Zone ship jitter', 'Bug Fix - Model slots'])
         # The model slots fix needs the game's code (test_wipeout_model_slots_move_to_the_reserve).
         self.assertTrue(compile_patches(WIPEOUT, [n for n in names[1:] if n != 'Bug Fix - Model slots'],
                                         '01.00', SEGMENTS))
@@ -488,6 +489,41 @@ class HalfResolutionTests(unittest.TestCase):
         for at in (0x0c, 0x27):  # both vmulss read K60
             self.assertEqual(0x964000 + at + 8 + struct.unpack_from('<i', cave, at + 4)[0], 0x964040)
         self.assertEqual(struct.unpack('<f', writes[0x964040])[0], 60.0)
+
+    def test_wipeout_zone_ceiling_follows_a_steady_frame_time(self):
+        # The ride-height ceiling's store (0x3454eb, vmovups [rax+0x40],xmm0) calls CEIL, which adds
+        # n * (n.v) * clamp(dt * EMA / DT - dt, -1/15, +1/60) before the store; the main loop's frame time
+        # store (0x6804b4, mov [DT],eax) calls DTC, which stores it and updates EMA. Both caves follow
+        # the Zone points cave (0x964000..0x964044) in the zero padding.
+        name = 'Bug Fix - Zone ship jitter'
+        # A launcher option, on by default (isEnabled), not forced on.
+        self.assertIn(name, selected_patches(WIPEOUT, '01.00', ''))
+        self.assertNotIn(name, selected_patches(WIPEOUT, '01.00', '', only=True))
+        writes = dict(compile_patches(WIPEOUT, [name], '01.00', SEGMENTS))
+        self.assertEqual(set(writes), {0x3454eb, 0x6804b4, 0x964080, 0x964100})
+        target = lambda at, call: at + 5 + struct.unpack_from('<i', call, 1)[0]
+        ceil_call, dtc_call = writes[0x3454eb], writes[0x6804b4]
+        self.assertEqual((ceil_call[0], len(ceil_call), target(0x3454eb, ceil_call)), (0xe8, 5, 0x964080))
+        self.assertEqual((dtc_call[0], dtc_call[5:], target(0x6804b4, dtc_call)), (0xe8, bytes.fromhex('90'), 0x964100))
+        ceil, dtc = writes[0x964080], writes[0x964100]
+        self.assertEqual(ceil[-6:], bytes.fromhex('c5f8114040c3'))  # the game's store, then ret
+        def rip(base, code, at, size):  # where the rip-relative operand of the instruction at `at` points
+            return base + at + size + struct.unpack_from('<i', code, at + size - 4)[0]
+        ema, dt = 0x161bb80 - 0x400000, 0x14e8a4c - 0x400000
+        self.assertEqual(dtc[:2], bytes.fromhex('8905'))  # mov [DT],eax: the game's own store first
+        self.assertEqual(rip(0x964100, dtc, 0, 6), dt)
+        self.assertEqual(rip(0x964100, dtc, 0x0a, 8), ema)  # vmovss xmm2,[EMA]
+        self.assertEqual(rip(0x964100, dtc, 0x49, 8), ema)  # vmovss [EMA],xmm2
+        self.assertEqual(rip(0x964080, ceil, 0x17, 8), ema)  # vmovss xmm2,[EMA]
+        self.assertEqual(rip(0x964080, ceil, 0x1f, 8), dt)   # vdivss xmm2,xmm2,[DT]
+        # The bounds (+1/60, -1/15) and the EMA's input cap (3x) and rate (1/64).
+        self.assertEqual([struct.unpack_from('<f', ceil, at)[0] for at in (0x31, 0x3e)],
+                         [struct.unpack('<f', bytes.fromhex(h))[0] for h in ('8988883c', '898888bd')])
+        self.assertEqual([struct.unpack_from('<f', dtc, at)[0] for at in (0x23, 0x2c)], [3.0, 1 / 64])
+        # Clear of the Zone points cave and of each other.
+        zone = dict(compile_patches(WIPEOUT, ['Bug Fix - Zone points above 60 FPS'], '01.00', SEGMENTS))
+        spans = sorted((a, a + len(b)) for a, b in list(writes.items()) + list(zone.items()))
+        self.assertTrue(all(a[1] <= b[0] for a, b in zip(spans, spans[1:])))
 
     def test_wipeout_fades_take_the_exact_factor(self):
         # The fades step once by 1 - (1 - rate)^(dt * 60) at any frame rate: F (x87: fyl2x, f2xm1, fscale
