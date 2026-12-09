@@ -1032,6 +1032,41 @@
             <Line Type="bytes" Address="0x006c938b" Pattern="41 ff 84 24 cc 00 03 00 c5 fa 10 45 d4 c4 c1 7a 58 84 24 f8 00 03 00" Value="e8{rel:CAVE:0}0f1f00"/>
         </PatchList>
     </Metadata>
+    <Metadata Title="WipEout Omega Collection" Name="Bug Fix - Zone ship jitter" Note="Stops the ship jittering up and down in Zone events (pre-race preview and racing), caused by uneven PC frame times. Keeps the smooth PS4 ride at any frame rate." Author="Vormulac" PatchVer="1.0" AppVer="01.00" AppElf="eboot.bin" isEnabled="true">
+        <!-- Each physics step the integrator 0x3463f0 calls the ship's controller (vtable +0x58 at 0x3464b9;
+             0x33fff0, then 0x344e30), then moves the body: pos += vel*dt (0x3464d8), then vel += forces
+             (0x34676f). The controller raycasts to the track (0x664940: normal n at [rbp-0x70]) and, more
+             than 3.0 above it (0x345468), pulls the body halfway back: pos += n*(3.0-d)*0.5, stored at
+             0x3454eb; the velocity is kept. In Zone an upward force holds the ship on that ceiling on every
+             frame (at its terminal speed against the drag), so after the integrator it shows 3 + 2*v*dt
+             above the track: with the PC's varying frame time it jittered every frame (pre-race and racing).
+             With even frame times the height is constant: a fixed step (a test) made the ship still.
+             The store becomes a call to CEIL: pos += n * (n.v) * (dt_nom - dt), clamped to -1/15 s (the
+             game's step cap: hitches are corrected in full) .. +1/60 s, then the store. dt is this
+             substep's (xmm6 at the store: the integrator's [rbp-0x60], passed as xmm0 to the controller,
+             xmm14 -> xmm15 -> [rbp-0x94]); dt_nom = dt * EMA / DT scales the average frame time like
+             this substep (0x3461b0: dt * timescale / substeps). The integrator's vel*dt then lands where a
+             steady step would. Registers: xmm2, xmm3, xmm5 are reloaded after the call (0x3454fe,
+             0x345507, 0x345510), xmm0 is dead until 0x345574; xmm1, xmm4, xmm6 are kept, ecx is saved;
+             nothing here changes the flags (jbe 0x3454f0 reads those of 0x3454e1).
+             EMA: where the main loop stores the frame time DT (0x6804b4, mov [0x14e8a4c],eax; its only
+             writer), DTC stores it and does ema += (min(dt, 3*ema) - ema)/64, starting at dt: about a
+             second at 60 FPS, loading spikes capped, and the uneven pacing at high limits (3.5/10/17 ms
+             frames at 144) still averages right. xmm1-5 are free before the import call at 0x6804ba.
+             CEIL and DTC follow CAVE (Bug Fix - Zone points above 60 FPS) in the zero padding; EMA is
+             4 bytes in the page slack after the data segment (it ends at 0x161bb6f, libc.prx is linked
+             at 0x1620000): read-write and zero at start. -->
+        <Target Name="CEIL" Address="0x00d64080" Pattern="cc ff ff ff 90 03 ec ff e0 ff ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00" At="0xf0"/>
+        <Target Name="DTC" Address="0x00d64100" Pattern="cc ff ff ff 90 03 ec ff e0 ff ff ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00" At="0x170"/>
+        <Target Name="DT" Address="0x014e8a4c" Pattern="c5 f9 7e c0 0f 47 c1 89 05 ?? ?? ?? ??" At="9" Ref="1"/>
+        <Target Name="EMA" Address="0x0161bb80"/>
+        <PatchList>
+            <Line Type="bytes" Address="0x00d64080" Target="CEIL" Value="c5f81090a0000000c5f8105d90c4e36940eb77c5d059ebc5fa1015{rel:EMA:0}c5ea5e15{rel:DT:0}c5ea59d6c5ea5cd651b98988883cc5f96ed9c5ea5dd3b9898888bdc5f96ed9c5ea5fd359c4e37904d200c5d059eac5f858c5c5f8114040c3"/>
+            <Line Type="bytes" Address="0x00d64100" Target="DTC" Value="8905{rel:DT:0}c5f96ec8c5fa1015{rel:EMA:0}c5e057dbc5eac2db00c4e3694ad13051b900004040c5f96ee1b90000803cc5f96ee959c5ea59dcc5f25dcbc5f25cdac5e259ddc5ea58d3c5fa1115{rel:EMA:0}c3"/>
+            <Line Type="bytes" Address="0x00a804b4" Pattern="c5 f9 7e c0 0f 47 c1 89 05 ?? ?? ?? ??" At="7" Value="e8{rel:DTC:0}90"/>
+            <Line Type="bytes" Address="0x007454eb" Pattern="c5 f0 59 c8 c5 e2 58 e1 c5 fa 16 c1 c4 e3 79 05 d1 01 c5 d2 58 c0 c4 e3 61 0d e4 01 c4 e3 79 05 db 01 c5 e2 58 d2 c4 e3 59 21 c0 14 c5 d8 57 e4 c5 f8 2e f4 c4 e3 79 21 c2 20 c5 f8 11 40 40 0f 86 ?? ?? ?? ??" At="58" Value="e8{rel:CEIL:0}"/>
+        </PatchList>
+    </Metadata>
     <Metadata Title="WipEout Omega Collection" Name="Bug Fix - Model slots" Note="Fixes a crash while a race loads (2048 Unity Square, Empire Climb): the game's list of loaded models was full. Always on." Author="AbdelmoumenDeghbouche" PatchVer="1.0" AppVer="01.00" AppElf="eboot.bin" isEnabled="true">
         <!-- Loaded models (rcsmodel, PS4.MaterialTable.inl) take a slot of a .bss table of 1396 entries
              of 0x360 bytes at 0xedf3e0 (in use: byte +0x114; count 0xedf3c4). 0x6265a0 scans for a
