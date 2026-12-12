@@ -2827,6 +2827,31 @@ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* pr
     }
 }
 
+// A large attachment-free area can still allocate tiles on a tiler (#241).
+// Liverpool synthesizes Z-pass results; if real occlusion queries are added,
+// exclude them here too. No draw, viewport or shader side effect is removed.
+bool Rasterizer::TinyVertexPass(const GraphicsPipeline* pipeline) const {
+    static const bool enabled = [] {
+        const char* value = std::getenv("GOW3_OMEGA_TINY_VERTEX_PASS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if (!enabled) {
+        return false;
+    }
+    const auto& key = pipeline->GetGraphicsKey();
+    if (key.mrt_mask || key.motion_vectors || db_desc.first || FrameCapture::Active() ||
+        GpuProfiler::Get()) {
+        return false;
+    }
+    const auto stages = pipeline->GetStages();
+    for (u32 i = 0; i < stages.size(); ++i) {
+        if (static_cast<bool>(stages[i]) != (i == u32(Shader::SwStage::Vertex))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline* pipeline) const {
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = Regs();
@@ -2853,6 +2878,7 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
     sig.stencil_valid = regs.depth_buffer.StencilValid();
+    sig.tiny_vertex_pass = TinyVertexPass(pipeline);
     return sig;
 }
 
@@ -3364,6 +3390,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         state.height = proxy.height;
         target_scale = {float(size.width) / float(native.width),
                         float(size.height) / float(native.height)};
+    }
+    if (!state.num_color_attachments && !state.depth_stencil_attachment.has_depth &&
+        !state.depth_stencil_attachment.has_stencil && !color_redirected && !depth_redirected &&
+        TinyVertexPass(pipeline)) {
+        state.width = std::min<u16>(state.width, 16);
+        state.height = std::min<u16>(state.height, 16);
     }
     if (census_on) {
         std::array<const VideoCore::ImageInfo*, AmdGpu::NUM_COLOR_BUFFERS> colors{};

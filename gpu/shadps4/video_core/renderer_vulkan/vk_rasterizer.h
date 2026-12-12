@@ -185,9 +185,11 @@ private:
         u32 depth_control = 0;
         bool depth_valid = false;
         bool stencil_valid = false;
+        bool tiny_vertex_pass = false;
         bool operator==(const BeginSignature&) const = default;
     };
     BeginSignature MakeBeginSignature(const GraphicsPipeline* pipeline) const;
+    bool TinyVertexPass(const GraphicsPipeline* pipeline) const;
     struct BeginMemo {
         bool valid = false;
         BeginSignature signature;
