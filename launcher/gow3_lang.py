@@ -1954,6 +1954,14 @@ EXTRA['es'].update({
     'Sent. Thank you!':
         'Enviado. ¡Gracias!',
 })
+EXTRA['pt'].update({
+    "Don't show this again": 'Não mostrar novamente',
+    'Show the support box when the launcher opens': 'Mostrar a janela de apoio ao abrir o launcher',
+})
+EXTRA['es'].update({
+    "Don't show this again": 'No volver a mostrar',
+    'Show the support box when the launcher opens': 'Mostrar la ventana de apoyo al abrir el launcher',
+})
 
 _tables = {}
 
