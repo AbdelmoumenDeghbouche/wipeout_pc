@@ -2309,9 +2309,24 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                              Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data, u32& write_index) {
     const u64 alignment = instance.StorageMinAlignment();
+    // CollectRingBindings emits at most one entry per buffer, in index order.
+    // Packed draws preserve that order, including gaps for uncopied buffers.
+    const RingBinding* next = nullptr;
+    u32 remaining = 0;
+    for (u32 i = 0; i < num_ring_stages; ++i) {
+        if (ring_stages[i].info == &stage) {
+            next = ring_stages[i].bindings;
+            remaining = ring_stages[i].count;
+            break;
+        }
+    }
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
-        const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
+        const RingBinding* ring = nullptr;
+        if (remaining && next->index == buffer_index) {
+            ring = next++;
+            --remaining;
+        }
         if (ring) {
             // Copied by the GPU command thread into the constant ring (read-only).
             // gow3: dump the ring's own copy, not the guest address. A binding whose bytes came
