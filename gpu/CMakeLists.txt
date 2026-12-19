@@ -500,6 +500,12 @@ target_include_directories(warmup-inbox-test PRIVATE shadps4)
 add_executable(compile-policy-test EXCLUDE_FROM_ALL ../tests/test_compile_policy.cpp)
 target_compile_options(compile-policy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(compile-policy-test PRIVATE shadps4)
+add_executable(precompile-shadow-test EXCLUDE_FROM_ALL ../tests/test_precompile_shadow.cpp)
+target_compile_options(precompile-shadow-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(precompile-shadow-test PRIVATE shadps4)
+add_executable(precompile-list-test EXCLUDE_FROM_ALL ../tests/test_precompile_list.cpp)
+target_compile_options(precompile-list-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(precompile-list-test PRIVATE shadps4)
 add_executable(memory-reserve-test EXCLUDE_FROM_ALL ../tests/test_memory_reserve.cpp)
 target_compile_options(memory-reserve-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(memory-reserve-test PRIVATE shadps4)
@@ -548,6 +554,14 @@ add_executable(async-fetch-snapshot-test EXCLUDE_FROM_ALL ../tests/test_async_fe
 target_compile_options(async-fetch-snapshot-test PRIVATE -UNDEBUG)
 target_include_directories(async-fetch-snapshot-test PRIVATE shim shadps4 third_party/gcn/include)
 target_link_libraries(async-fetch-snapshot-test PRIVATE Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum)
+add_executable(fetch-description-test EXCLUDE_FROM_ALL ../tests/test_fetch_description.cpp
+    shadps4/shader_recompiler/frontend/fetch_shader.cpp
+    shadps4/shader_recompiler/frontend/decode.cpp
+    shadps4/shader_recompiler/frontend/format.cpp)
+target_compile_options(fetch-description-test PRIVATE -UNDEBUG)
+target_include_directories(fetch-description-test PRIVATE shim shadps4 third_party/gcn/include)
+target_link_libraries(fetch-description-test PRIVATE Vulkan::Headers fmt::fmt Boost::headers
+    magic_enum::magic_enum)
 add_executable(texture-set-key-test EXCLUDE_FROM_ALL ../tests/test_texture_set_key.cpp)
 target_compile_options(texture-set-key-test PRIVATE -UNDEBUG)
 target_include_directories(texture-set-key-test PRIVATE shim shadps4 third_party/gcn/include)
