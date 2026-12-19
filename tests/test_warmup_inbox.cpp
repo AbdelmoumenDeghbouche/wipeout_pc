@@ -21,6 +21,24 @@ int main() {
     assert(!UseOnDemandPipelines(false, true, false, true));
     assert(!UseOnDemandPipelines(true, false, false, true));
     assert(!UseOnDemandPipelines(true, true, true, true));
+    // The start-up rebuild runs unless the list needed code from the game files and fewer than
+    // 9 in 10 of those programs were read (no game folder, an archive not read): then the start
+    // goes on as without a list.
+    static_assert(GameCodeSuffices(0, 0));
+    static_assert(GameCodeSuffices(1283, 1283));
+    static_assert(GameCodeSuffices(1283, 1282)); // the shipped list: one program not found
+    static_assert(GameCodeSuffices(1283, 1155));
+    static_assert(!GameCodeSuffices(1283, 1154));
+    static_assert(!GameCodeSuffices(1283, 0));
+    static_assert(!GameCodeSuffices(1, 0));
+    static_assert(GameCodeSuffices(0xffffffffu, 0xffffffffu));
+    static_assert(!GameCodeSuffices(0xffffffffu, 0xe6666665u));
+    // A rebuild start runs the pipeline pass unless two passes in a row did not finish (count
+    // absent: 0).
+    static_assert(!SkipsPipelinePass(0));
+    static_assert(!SkipsPipelinePass(1)); // one quit in the pass still builds again
+    static_assert(SkipsPipelinePass(2));
+    static_assert(SkipsPipelinePass(3));
     assert(WarmupThreadCount(1) == 1 && WarmupThreadCount(2) == 1 && WarmupThreadCount(4) == 1);
     assert(WarmupThreadCount(6) == 4 && WarmupThreadCount(8) == 6 && WarmupThreadCount(32) == 6);
 

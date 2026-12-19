@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <variant>
 #include <boost/container/static_vector.hpp>
@@ -17,6 +18,7 @@
 #include "shader_recompiler/specialization.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_precompile_pass.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_async_compiler.h"
 
@@ -114,6 +116,13 @@ struct PipelineSelection {
     bool compilation_pending = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
+    /// gow3 (GOW3_PRECOMPILE_BOOT): with `worker`, the start-up pipeline pass: the lookup first
+    /// reads a program missing from program_cache from the store (LoadDiskProgram). It still
+    /// translates nothing: a missing program or permutation fails the selection.
+    bool from_store = false;
+    /// gow3: set: a start-up rebuild from a precompile list (vk_precompile_boot.cpp) translates
+    /// the programs, not program_cache.
+    struct PrecompileBoot* boot{};
 };
 
 /// gow3: a draw-preparation worker's own program state (see vk_draw_prep.h).
@@ -129,9 +138,20 @@ struct PrepWorker {
     std::unordered_map<const Program*, Shader::Info> infos;
     boost::container::static_vector<Stage, MaxShaderStages> stages;
     bool failed = false;
+    /// gow3 (GOW3_PRECOMPILE_BOOT): why the lookup failed (a static text) and the SwStage it
+    /// failed at, so the pipeline pass's log can say which program or permutation it was.
+    const char* failure = nullptr;
+    u32 failed_stage = 0;
 };
 
 struct PreparedDraw;
+
+/// gow3 (GOW3_PRECOMPILE_BOOT, vk_precompile_boot.cpp): the start-up rebuild and the list it
+/// translated, kept for its pipeline pass (PipelineCache::BuildPrecompilePipelines).
+struct PrecompileBootDeleter {
+    void operator()(PrecompileBoot* boot) const;
+};
+using PrecompileBootPtr = std::unique_ptr<PrecompileBoot, PrecompileBootDeleter>;
 
 class PipelineCache {
 public:
@@ -145,7 +165,9 @@ public:
     /// gow3: the same load on low-priority threads while the game runs; the GPU thread takes
     /// the results a few at a time (PumpWarmUp). False when it cannot (zip archive store).
     bool StartBackgroundWarmUp();
-    void StartOnDemand();
+    /// `progress(done, total)`: only while a start-up rebuild runs (PreparePrecompileList,
+    /// RunPrecompileList, BuildPrecompilePipelines).
+    void StartOnDemand(const std::function<void(u32 done, u32 total)>& progress);
     void Sync();
     void ReportCompilerStats();
 
@@ -206,6 +228,41 @@ private:
     bool RefreshGraphicsKey(PipelineSelection& sel);
     bool RefreshGraphicsStages(PipelineSelection& sel);
     bool RefreshComputeKey();
+    friend struct PrecompileBoot;
+    /// gow3 (GOW3_PRECOMPILE_BOOT, vk_precompile_boot.cpp): the start-up rebuild in two steps.
+    /// PreparePrecompileList reads the list and the code it needs from the game files, before
+    /// anything is dropped: true keeps them for RunPrecompileList. False without a list, with
+    /// the switch off, a list that cannot be read or no fault guard, and (logged as skipped)
+    /// when the game files gave too little of that code or the list needs code and has no index
+    /// (GameCodeSuffices); the start then goes on as without a list.
+    bool PreparePrecompileList(const std::function<void(u32 done, u32 total)>& progress);
+    /// Translates the prepared list into the store after a recompiler change dropped its
+    /// shaders; false when nothing was prepared or the rebuild stopped. `progress(done, total)`
+    /// follows the entries (Precompile::BootProgressOf).
+    bool RunPrecompileList(const std::function<void(u32 done, u32 total)>& progress);
+    /// gow3 (GOW3_PRECOMPILE_BOOT): after RunPrecompileList and IndexDiskShaders, builds
+    /// the pipeline of every entry the rebuild built before the start goes on, unless
+    /// GOW3_PRECOMPILE_BOOT_PIPELINES=0; then releases the rebuild. Nothing without one.
+    /// `on_screen(done, total)` goes on from the rebuild's count.
+    void BuildPrecompilePipelines(const std::function<void(u32 done, u32 total)>& on_screen);
+    Result BootProgram(PipelineSelection& sel, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
+                       const Shader::ShaderParams& params, Shader::Backend::Bindings& binding,
+                       const Shader::RuntimeInfo& runtime_info);
+    /// gow3: hands the pipeline `sel` selected to the compile workers, as a draw's background
+    /// build; false when their queue is full. `live`: the Infos the published pipeline binds,
+    /// `pass`: a build the pipeline pass handed over (AsyncGraphicsCompilation::pass).
+    bool StartGraphicsBuild(const PipelineSelection& sel,
+                            const std::array<const Shader::Info*, MaxShaderStages>& live,
+                            bool pass);
+    /// gow3 (GOW3_PRECOMPILE_BOOT): the pipeline a pass selection (`from_store`) found, handed to
+    /// the compile workers unless it is built or being built. Called while the selection's shadow
+    /// copy is mapped: the build's snapshot reads it.
+    Precompile::PipelineStep StartPassPipeline(const PipelineSelection& selection);
+    /// gow3 (GOW3_PRECOMPILE_BOOT): whether every build the pass handed over is done by
+    /// `until_ns` (CompilePolicy::Now), waiting for them until then.
+    bool WaitPassBuilds(u64 until_ns);
+    /// gow3 (GOW3_PRECOMPILE_BOOT): builds the pass handed over that are not published yet.
+    [[nodiscard]] size_t PassBuildsRunning() const;
 
     void DumpShader(std::span<const u32> code, u64 hash, Shader::HwStage stage, size_t perm_idx,
                     std::string_view ext);
@@ -269,14 +326,30 @@ private:
         u64 keys_skipped, keys_written;
     } disk_stats{}, disk_reported{};
     std::chrono::steady_clock::time_point disk_report{};
+    /// GOW3_DISK_SHADERS and the toggle bit allow disk shaders (StartOnDemand,
+    /// PrecompileBootBeforeWarmUp).
+    [[nodiscard]] bool DiskShadersWanted() const;
     [[nodiscard]] bool DiskShadersActive() const;
     void IndexDiskShaders();
+    /// The shared part of StartOnDemand and PrecompileBootBeforeWarmUp, with the store open,
+    /// concurrent reads and disk shaders wanted: index the store, or read the list and rebuild. The
+    /// list and its code are read before anything is dropped. `compatible`: CheckCacheProfile's
+    /// result; the store's records are read only when true. `on_demand`: StartOnDemand. Without a
+    /// ready list it still drops a store with another marker; a warm-up start leaves that store and
+    /// disk_shaders as they were. True when the saved shader files were dropped.
+    bool BeginDiskShaders(bool compatible, bool on_demand,
+                          const std::function<void(u32 done, u32 total)>& progress);
+    void RebuildDiskShaders(const char* why, u32 unfinished_passes,
+                            const std::function<void(u32 done, u32 total)>& progress);
     bool LoadDiskProgram(u64 hash);
     /// Index for a new permutation: a slot the store left empty, else the next one.
     [[nodiscard]] size_t NewPermutationIndex(const Program& program) const;
     /// False when this pipeline key is already in the store (nothing to write).
     bool NewPipelineKey(const std::string& name);
     void ReportDiskShaders();
+
+    /// gow3: the start-up rebuild until its pipeline pass ends, null otherwise.
+    PrecompileBootPtr precompile_boot;
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,
