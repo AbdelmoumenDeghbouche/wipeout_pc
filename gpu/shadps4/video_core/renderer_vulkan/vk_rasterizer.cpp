@@ -2501,6 +2501,19 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
 void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index,
                               bool& barrier, bool on_helper) {
+    // Empty image lists cannot be texture-set candidates. Keep scratch
+    // lifetime, descriptor numbering and standalone sampler writes intact.
+    if (stage.images.empty()) {
+        image_bindings.clear();
+        image_binding_entries.clear();
+        image_desc_overflow.clear();
+        image_desc_storage.clear();
+        ++bind_epoch;
+        if (!stage.samplers.empty()) {
+            BindSamplers(stage, prepared, binding, write_index);
+        }
+        return;
+    }
     const u32 first_image_idx = image_infos.size();
     TextureSet* set_slot = nullptr;
     // gow3: without a prepared draw (0 workers) the GPU thread fetches and hashes the stage's T#s
