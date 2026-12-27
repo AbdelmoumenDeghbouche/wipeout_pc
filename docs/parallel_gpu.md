@@ -101,6 +101,17 @@ Findings, in the order they were fixed:
 Result: stalls are mostly 40–50 ms (GPU thread ~30 ms of draw work plus ~12 ms of copies)
 instead of 60–170 ms; the area load frame 350 ms instead of 430–760 ms.
 
+### Large uploads
+
+A 20 MiB upload needs a dedicated buffer even when the ring has 512 MiB free in 16 MiB
+blocks. Set `GOW3_STAGING_GROUP_UPLOADS=1` before launch to combine every eight prewarmed
+blocks into one 128 MiB block. The startup budget stays the same. If memory runs short
+during prewarming, the pool finishes with 16 MiB blocks.
+
+Non-deferred `HostUncached` uploads over 16 MiB and up to 128 MiB use the ring if they
+fit without waiting. Otherwise they use the dedicated cache. The pool frees whole blocks,
+so it can retain more memory after loading. Unset the variable and restart to revert.
+
 ## Step 2, first slice: resource sharps on the workers (2026-09-30)
 
 A prepared stage now also carries the sharps its worker read from the flattened user data:
