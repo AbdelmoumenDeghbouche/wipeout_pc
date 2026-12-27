@@ -41,6 +41,7 @@ void runtime_memory_set_gpu_hooks(void (*map)(uintptr_t, uint64_t),
 __attribute__((visibility("default"))) void runtime_restart(void) { std::abort(); }
 // This renderer fixture maps guest data, but never loads a guest executable.
 __attribute__((visibility("default"))) unsigned char *runtime_image_base(void) { return nullptr; }
+__attribute__((visibility("default"))) uint64_t runtime_image_size(void) { return 0; }
 }
 
 // Keep Vulkan-Hpp's dispatcher layout consistent with the library before enabling asserts.
@@ -49,6 +50,12 @@ __attribute__((visibility("default"))) unsigned char *runtime_image_base(void) {
 
 namespace {
 constexpr u64 GuestBytes = 16 << 20;
+
+bool GroupUploadsEnabled() {
+    const char *value = std::getenv("GOW3_STAGING_GROUP_UPLOADS");
+    return value && std::strcmp(value, "1") == 0;
+}
+
 bool RunCase(const Vulkan::Instance &instance, Vulkan::Scheduler &scheduler,
              Vulkan::Runtime &runtime, VideoCore::TextureCache &cache, void *guest, u32 layers = 1,
              bool tiled = false, bool pro = false, u32 bits = 32, bool jumps = false) {
@@ -262,8 +269,13 @@ int main() {
             const auto charge =
                 staging.UploadReservationBytes(size, instance.StorageMinAlignment());
             assert(charge >= ref.size);
-            if (size > (16ull << 20))
+            // A 17 or 20 MiB reservation may share a 128 MiB host block, even at offset zero.
+            // A dedicated buffer for either request must still fit the submission charge.
+            const bool shared = GroupUploadsEnabled() && ref.buffer->SizeBytes() == (128ull << 20);
+            if (size > (16ull << 20) && !shared)
                 assert(charge >= ref.buffer->SizeBytes());
+            assert(ref.size == size && ref.offset % instance.StorageMinAlignment() == 0);
+            assert(ref.offset + size <= ref.buffer->SizeBytes());
             std::printf("STAGING_BUDGET requested=%llu allocated=%llu charge=%llu\n",
                         (unsigned long long)size, (unsigned long long)ref.buffer->SizeBytes(),
                         (unsigned long long)charge);

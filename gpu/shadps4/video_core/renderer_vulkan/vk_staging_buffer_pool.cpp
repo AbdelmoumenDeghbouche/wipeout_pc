@@ -36,8 +36,17 @@ constexpr u64 LOW_MEMORY_IDLE_FRAMES = 120;
 constexpr u64 PREWARM_BLOCKS = 8;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
+constexpr u64 GROUP_SIZE = 128_MB;
 // gow3: no large upload for this long and a load is over: idle large buffers all go.
 constexpr auto QUIET_TIME = std::chrono::seconds(5);
+
+bool GroupUploads() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("GOW3_STAGING_GROUP_UPLOADS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
 
 u64 RoundAllocationSize(u64 size) {
     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
@@ -56,13 +65,22 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
     const u64 prewarm = reserve ? std::max(keep_blocks, PREWARM_BLOCKS) : PREWARM_BLOCKS;
     const auto start = std::chrono::steady_clock::now();
     Ring& ring = rings[u32(MemoryType::HostUncached)];
-    for (u64 i = 0; i < prewarm; ++i) {
+    // Repartition only the bytes already budgeted for host uploads. If a large
+    // allocation fails, finish prewarming with the original block size.
+    bool group = GroupUploads();
+    for (u64 left = prewarm * BLOCK_SIZE; left != 0;) {
+        const u64 size = group && left >= GROUP_SIZE ? GROUP_SIZE : BLOCK_SIZE;
         auto& block = ring.blocks.emplace_back(Block{
             .buffer = std::make_unique<VideoCore::StreamBuffer>(
-                instance, scheduler, MemoryType::HostUncached, BLOCK_SIZE),
+                instance, scheduler, MemoryType::HostUncached, size,
+                size == GROUP_SIZE ? BLOCK_SIZE : 0),
             .last_used_frame = frame,
             .last_used_time = std::chrono::steady_clock::now(),
         });
+        left -= block.buffer->SizeBytes();
+        if (block.buffer->SizeBytes() != size) {
+            group = false;
+        }
         if (!block.buffer->mapped_data.empty()) {
             std::memset(block.buffer->mapped_data.data(), 0, block.buffer->mapped_data.size());
         }
@@ -89,11 +107,12 @@ u64 StagingBufferPool::UploadReservationBytes(u64 size, u64 alignment) {
 
 StagingBufferRef StagingBufferPool::Request(u64 size, MemoryType type, u64 alignment,
                                             bool deferred) {
-    Ring& ring = rings[u32(type)];
-    if (deferred || size > BLOCK_SIZE) {
-        return RequestLarge(size, type, deferred);
+    const bool fits_ring = size <= BLOCK_SIZE ||
+                           (type == MemoryType::HostUncached && size <= GROUP_SIZE && GroupUploads());
+    if (!deferred && fits_ring) {
+        return RequestFromRing(rings[u32(type)], size, alignment, type);
     }
-    return RequestFromRing(ring, size, alignment, type);
+    return RequestLarge(size, type, deferred);
 }
 
 StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 alignment,
@@ -118,6 +137,10 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
     }
 
     if (!best) {
+        // Reserve(..., false) found no free range. Never grow the ring for a large upload.
+        if (size > BLOCK_SIZE) {
+            return RequestLarge(size, type, false);
+        }
         best = &ring.blocks.emplace_back(Block{
             .buffer =
                 std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type, BLOCK_SIZE),
@@ -226,6 +249,14 @@ void StagingBufferPool::TrimRing(Ring& ring) {
     const u64 keep = !upload ? 0 : low_memory ? std::min(keep_blocks, PREWARM_BLOCKS) : keep_blocks;
     const u64 idle_frames = low_memory ? LOW_MEMORY_IDLE_FRAMES : RING_IDLE_FRAMES;
     auto& blocks = ring.blocks;
+    // The keep setting counts 16 MiB units even when the ring has mixed block sizes.
+    u64 live_bytes = blocks.size() * BLOCK_SIZE;
+    if (upload && GroupUploads()) {
+        live_bytes = 0;
+        for (const Block& block : blocks) {
+            live_bytes += block.buffer->SizeBytes();
+        }
+    }
     const auto now = std::chrono::steady_clock::now();
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
@@ -233,9 +264,11 @@ void StagingBufferPool::TrimRing(Ring& ring) {
         // ones serve loads only; races tick too rarely for 3000 frames to pass (1.2 GB kept).
         const bool idle = frame - block.last_used_frame >= idle_frames ||
                           now - block.last_used_time >= QUIET_TIME;
-        if (blocks.size() <= keep || !idle || !scheduler.IsFree(block.buffer->LastTick())) {
+        const u64 remaining = live_bytes - block.buffer->SizeBytes();
+        if (remaining < keep * BLOCK_SIZE || !idle || !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }
+        live_bytes = remaining;
         blocks.erase(blocks.begin() + i);
         if (i < ring.current) {
             --ring.current;
