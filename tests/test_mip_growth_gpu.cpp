@@ -56,6 +56,67 @@ bool GroupUploadsEnabled() {
     return value && std::strcmp(value, "1") == 0;
 }
 
+void CheckUploadReuse(const Vulkan::Instance &instance, Vulkan::Scheduler &scheduler,
+                      Vulkan::Runtime &runtime) {
+    using VideoCore::MemoryType;
+    constexpr u64 MiB = 1ull << 20;
+    constexpr auto host = MemoryType::HostUncached;
+    auto &pool = runtime.GetStagingPool();
+    const u64 alignment = instance.StorageMinAlignment();
+    const auto first = pool.Request(16 * MiB, host, alignment);
+    const auto second = pool.Request(20 * MiB, host, alignment);
+    assert(first.offset == 0 && first.mapped && second.mapped);
+    if (!GroupUploadsEnabled()) {
+        assert(first.buffer->SizeBytes() == 16 * MiB);
+        assert(first.buffer != second.buffer && second.offset == 0);
+        scheduler.Finish();
+        return;
+    }
+
+    assert(first.buffer->SizeBytes() == 128 * MiB);
+    assert(first.buffer == second.buffer && second.offset >= first.size);
+    assert(second.offset % alignment == 0 && second.offset + second.size <= 128 * MiB);
+    assert(second.mapped == first.mapped + second.offset);
+    // The GPU must see both ranges, including the nonzero source offset.
+    const std::array<u32, 2> words{0x11223344, 0xaabbccdd};
+    std::memcpy(first.mapped, &words[0], sizeof(u32));
+    std::memcpy(second.mapped, &words[1], sizeof(u32));
+    first.Flush();
+    second.Flush();
+    VideoCore::Buffer readback(instance, 0, sizeof(words), MemoryType::HostCached);
+    const std::array<vk::BufferCopy, 2> copies{{
+        {first.offset, 0, sizeof(u32)}, {second.offset, sizeof(u32), sizeof(u32)}}};
+    runtime.CopyBuffer(first.buffer, &readback, copies);
+    runtime.AccessBuffer(&readback, 0, sizeof(words), vk::PipelineStageFlagBits2::eHost,
+                         vk::AccessFlagBits2::eHostRead);
+    runtime.FlushBarriers();
+    scheduler.Finish();
+    readback.Invalidate(0, sizeof(words));
+    assert(std::memcmp(readback.mapped_data.data(), words.data(), sizeof(words)) == 0);
+
+    // Wrap after completion, then keep this whole block in flight. Under pressure
+    // the other prewarmed blocks can go after 120 frames, even with a 512 MiB floor.
+    const auto full = pool.Request(128 * MiB, host, alignment);
+    assert(full.buffer == first.buffer && full.offset == 0);
+    const auto tick = scheduler.CurrentTick();
+    pool.SetLowMemory(true);
+    for (int frame = 0; frame < 120; ++frame)
+        pool.TickFrame();
+    pool.SetLowMemory(false);
+    const auto miss = pool.Request(16 * MiB + 1, host, alignment);
+    assert(miss.buffer != full.buffer && miss.offset == 0);
+    assert(miss.buffer->SizeBytes() <= pool.UploadReservationBytes(miss.size, alignment));
+    assert(scheduler.CurrentTick() == tick);
+    scheduler.Finish();
+    const auto held = pool.Request(20 * MiB, host, alignment, true);
+    assert(held.buffer != full.buffer && held.offset == 0);
+    pool.FreeDeferred(held);
+    const auto oversized = pool.Request(128 * MiB + 1, host, alignment);
+    assert(oversized.offset == 0 && oversized.buffer->SizeBytes() >= oversized.size);
+    scheduler.Finish();
+    std::puts("PASS: grouped uploads, GPU copy, wrap and dedicated fallback");
+}
+
 bool RunCase(const Vulkan::Instance &instance, Vulkan::Scheduler &scheduler,
              Vulkan::Runtime &runtime, VideoCore::TextureCache &cache, void *guest, u32 layers = 1,
              bool tiled = false, bool pro = false, u32 bits = 32, bool jumps = false) {
@@ -210,6 +271,7 @@ int main() {
         Vulkan::Instance instance(0, true);
         Vulkan::Scheduler scheduler(instance);
         Vulkan::Runtime runtime(instance, scheduler);
+        CheckUploadReuse(instance, scheduler, runtime);
         AmdGpu::Liverpool liverpool;
         // Keep the large inline texture caches off the default Windows stack.
         auto rasterizer_storage =
