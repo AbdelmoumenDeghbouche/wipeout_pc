@@ -12,6 +12,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_blend_rewrite.h"
+#include "video_core/renderer_vulkan/vk_compile_policy.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_lighting_test.h"
@@ -449,6 +450,13 @@ GraphicsPipeline::GraphicsPipeline(
         PreloadMemoryStop().Report(static_cast<int>(pipeline_result)); // #149
         return;
     }
+    // gow3 (GOW3_PRECOMPILE_BOOT): a pipeline the pass selected is no draw the game issued; one
+    // the driver refuses is dropped (Handle() null, PublishGraphics) instead of ending the game.
+    if (pipeline_result != vk::Result::eSuccess && t_pass_build) {
+        LOG_WARNING(Render_Vulkan, "Precompile boot: graphics pipeline {} not built ({})",
+                    debug_str, vk::to_string(pipeline_result));
+        return;
+    }
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
@@ -470,6 +478,12 @@ GraphicsPipeline::GraphicsPipeline(
                         "Cached squaring pass of {} not built ({}), left out of the warm-up",
                         debug_str, vk::to_string(square_result));
             PreloadMemoryStop().Report(static_cast<int>(square_result));
+            pipeline.reset();
+            return;
+        }
+        if (square_result != vk::Result::eSuccess && t_pass_build) {
+            LOG_WARNING(Render_Vulkan, "Precompile boot: squaring pass of {} not built ({})",
+                        debug_str, vk::to_string(square_result));
             pipeline.reset();
             return;
         }

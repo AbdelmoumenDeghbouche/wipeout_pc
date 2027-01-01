@@ -35,4 +35,9 @@ struct CompilePolicy {
 
 inline CompilePolicy g_compile_policy;
 
+/// gow3 (GOW3_PRECOMPILE_BOOT): set on a compile worker while it builds a pipeline the start-up
+/// pipeline pass handed over: a pipeline the driver refuses is dropped, not asserted
+/// (vk_graphics_pipeline.cpp). The pass clears the policy when it ends.
+inline thread_local bool t_pass_build = false;
+
 } // namespace Vulkan
