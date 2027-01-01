@@ -816,11 +816,9 @@ void Presenter::PresentLoadingFrame() {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
     }
     if (!swapchain.AcquireNextImage()) {
-        // As in Present: without this each call kept an image, and the last one waited for ever.
+        // Gives back the acquired image: with all of them kept the next acquire never returns.
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
-        if (!swapchain.AcquireNextImage()) {
-            return;
-        }
+        return;
     }
     const vk::Image image = swapchain.Image();
     const vk::Extent2D extent = swapchain.GetExtent();
