@@ -44,6 +44,9 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     // MangoWC at 125% gave pixel density 1.00, a 2048x1152 picture stretched to 2560x1440): the
     // window is drawn 1:1 in pixels. Wayland only; other video drivers ignore it.
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "1");
+    // The game reads the pad from its own thread. Keep pad events when this
+    // window is not the focused one, or that read sees the pad as it was opened.
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         UNREACHABLE_MSG("Failed to initialize SDL video: {}", SDL_GetError());
     }

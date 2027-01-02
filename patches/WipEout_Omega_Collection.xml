@@ -824,12 +824,14 @@
              (0x3d37ca); when it runs before the flag is set it takes the other path and never sets
              0xaef390, so the main thread sleeps forever (#43). On the PS4 the lower-priority thread
              starts later; on a PC it can start at once. The flag is now set before the thread starts:
-             the same three instructions, reordered. -->
-        <Target Name="START" Address="0x007d20e0" Pattern="48 89 df 48 8d 05 ?? ?? ?? ?? c7 43 08 03 00 00 00 c6 43 0c 00 c7 43 18 00 00 00 00 48 c7 43 10 00 00 00 00 48 89 03 e8 ?? ?? ?? ?? 80 3d ?? ?? ?? ?? 00 c6 05 ?? ?? ?? ?? 01 75 24" At="40" Ref="1"/>
-        <Target Name="DONE" Address="0x00eef390" Pattern="48 89 df 48 8d 05 ?? ?? ?? ?? c7 43 08 03 00 00 00 c6 43 0c 00 c7 43 18 00 00 00 00 48 c7 43 10 00 00 00 00 48 89 03 e8 ?? ?? ?? ?? 80 3d ?? ?? ?? ?? 00 c6 05 ?? ?? ?? ?? 01 75 24" At="46" Ref="1" Tail="1"/>
-        <Target Name="FLAG" Address="0x00eef4c6" Pattern="48 89 df 48 8d 05 ?? ?? ?? ?? c7 43 08 03 00 00 00 c6 43 0c 00 c7 43 18 00 00 00 00 48 c7 43 10 00 00 00 00 48 89 03 e8 ?? ?? ?? ?? 80 3d ?? ?? ?? ?? 00 c6 05 ?? ?? ?? ?? 01 75 24" At="53" Ref="1" Tail="1"/>
+             the same three instructions, reordered. CUSA05670 01.00 has the same site with jne
+             displacement 0x29 instead of 0x24, so the displacement is a wildcard. 0x24 still matches.
+             Uniqueness was checked on that 01.00 eboot only. -->
+        <Target Name="START" Address="0x007d20e0" Pattern="48 89 df 48 8d 05 ?? ?? ?? ?? c7 43 08 03 00 00 00 c6 43 0c 00 c7 43 18 00 00 00 00 48 c7 43 10 00 00 00 00 48 89 03 e8 ?? ?? ?? ?? 80 3d ?? ?? ?? ?? 00 c6 05 ?? ?? ?? ?? 01 75 ??" At="40" Ref="1"/>
+        <Target Name="DONE" Address="0x00eef390" Pattern="48 89 df 48 8d 05 ?? ?? ?? ?? c7 43 08 03 00 00 00 c6 43 0c 00 c7 43 18 00 00 00 00 48 c7 43 10 00 00 00 00 48 89 03 e8 ?? ?? ?? ?? 80 3d ?? ?? ?? ?? 00 c6 05 ?? ?? ?? ?? 01 75 ??" At="46" Ref="1" Tail="1"/>
+        <Target Name="FLAG" Address="0x00eef4c6" Pattern="48 89 df 48 8d 05 ?? ?? ?? ?? c7 43 08 03 00 00 00 c6 43 0c 00 c7 43 18 00 00 00 00 48 c7 43 10 00 00 00 00 48 89 03 e8 ?? ?? ?? ?? 80 3d ?? ?? ?? ?? 00 c6 05 ?? ?? ?? ?? 01 75 ??" At="53" Ref="1" Tail="1"/>
         <PatchList>
-            <Line Type="bytes" Address="0x00a7a514" Pattern="48 89 df 48 8d 05 ?? ?? ?? ?? c7 43 08 03 00 00 00 c6 43 0c 00 c7 43 18 00 00 00 00 48 c7 43 10 00 00 00 00 48 89 03 e8 ?? ?? ?? ?? 80 3d ?? ?? ?? ?? 00 c6 05 ?? ?? ?? ?? 01 75 24" At="36" Value="48 89 03 c6 05 {rel:FLAG:1} 01 e8 {rel:START:0} 80 3d {rel:DONE:1} 00"/>
+            <Line Type="bytes" Address="0x00a7a514" Pattern="48 89 df 48 8d 05 ?? ?? ?? ?? c7 43 08 03 00 00 00 c6 43 0c 00 c7 43 18 00 00 00 00 48 c7 43 10 00 00 00 00 48 89 03 e8 ?? ?? ?? ?? 80 3d ?? ?? ?? ?? 00 c6 05 ?? ?? ?? ?? 01 75 ??" At="36" Value="48 89 03 c6 05 {rel:FLAG:1} 01 e8 {rel:START:0} 80 3d {rel:DONE:1} 00"/>
         </PatchList>
     </Metadata>
     <Metadata Title="WipEout Omega Collection" Name="Bug Fix - Effects above 60 FPS" Note="The shield, the weapon-absorb effect, the Detonator bomb's explosion and smoke ring, the boost flare and the underwater sound fade in and out at any frame rate, the ship's idle hover (and the camera following it) moves smoothly, the outside cameras lean with acceleration as much as at 60 FPS, wall hits and landings shake the camera as long as at 60 FPS, and other players' ships online settle onto their network positions as at 60 FPS. All of them move with the timing of the 60 FPS game at any frame rate. Without it, above 60 FPS they stay where they started: the shield shows only after a hit and then stays on screen; the hover moves in 1/60 s jumps. Always on." Author="nero" PatchVer="1.0" AppVer="01.00" AppElf="eboot.bin" isEnabled="true">

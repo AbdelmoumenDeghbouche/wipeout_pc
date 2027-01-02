@@ -523,9 +523,19 @@ static void neutral(PadData *d) {
     d->connected=1; d->connected_count=connected_count ? connected_count : 1;
     d->timestamp=now_us();
 }
+/* The game samples the pad off the window thread, which is the thread that pumps SDL.
+ * Without a refresh here the buttons and sticks stay as they were when the pad was opened. */
+static void refresh_gamepads(void) {
+    static uint64_t last;
+    const uint64_t now=now_us();
+    if (now-last<4000) return;
+    last=now;
+    SDL_UpdateGamepads();
+}
 /* A gamepad's buttons (pad_map), sticks, triggers and touchpad; nothing without one. */
 static void read_gamepad(SDL_Gamepad *g, PadData *d) {
     if (g) {
+        refresh_gamepads();
         for (size_t i=0;i<pad_map.count;++i)
             if (SDL_GetGamepadButton(g,(SDL_GamepadButton)pad_map.entries[i].source)) d->buttons|=pad_map.entries[i].ps;
         const uint32_t mapped=d->buttons;
